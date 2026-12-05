@@ -3,14 +3,14 @@
 
 pkgname=litecompmgr
 pkgver=0.8.0
-pkgrel=1
+pkgrel=3
 pkgdesc="A lightweight X11 compositor (fork of fastcompmgr) with working fades, fade-out snapshots and rounded corners."
 arch=('x86_64')
 url="https://github.com/ENTsSoftware/litecompmgr"
 license=('MIT')
 depends=('glibc' 'libx11' 'libxcomposite' 'libxdamage' 'libxfixes' 'libxrender')
-source=("litecompmgr-$pkgver.tar.gz::https://github.com/ENTsSoftware/litecompmgr/releases/download/v$pkgver/litecompmgr-$pkgver.tar.gz")
-b2sums=('4b5d8ab84c1e7b655961db0f9fc17fc191a3708f02f5b6ada0cb9da306eaca36f505396cd3cd0d57e81e4717ccc89c2d9fadebd986766c1e1bfdbd9e771e80b6')
+source=("litecompmgr-$pkgver.tar.gz")
+b2sums=('1aab8a28bc863fa9ba69bf5232f0a5dc4375e38b06e3d436a3c35c53da7a37fd7a2d34368c8d796346a779d991d7a7d24cad9077c39975018bf52fe160745201')
 
 build() {
   cd "$pkgname-$pkgver"

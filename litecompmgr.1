@@ -4,7 +4,13 @@
 litecompmgr \- a lightweight compositor for X11
 .SH SYNOPSIS
 .nf
-.B litecompmgr [\-d display] [\-r radius] [\-o opacity] [\-l left-offset] [\-t top-offset] [\-i opacity] [\-e opacity] [\-R radius] [\-cCfFS]
+.B litecompmgr [\-d display] [\-r radius] [\-o opacity] [\-l left-offset] [\-t top-offset]
+.br
+.B [\-I fade-in-step] [\-O fade-out-step] [\-D fade-delta] [\-m opacity]
+.br
+.B [\-i opacity] [\-e opacity] [\-R radius] [\-cCfFS]
+.br
+.B [\-\-exclude\-class=class] [\-\-shadow\-red value] [\-\-shadow\-green value] [\-\-shadow\-blue value]
 .fi
 .SH DESCRIPTION
 .B litecompmgr
@@ -41,6 +47,9 @@ Specifies the opacity change between steps while fading out.
 .BI \-D\ fade-delta
 Specifies the time (in milliseconds) between steps in a fade.
 .TP
+.BI \-m\ opacity
+Specifies the opacity for menus. (default 1.0)
+.TP
 .BI \-c
 Enable client-side shadows on windows.
 .TP
@@ -73,7 +82,20 @@ still composited normally.
 .TP
 .BI \-S
 Enables synchronous operation.  Useful for debugging.
+.TP
+.BI \-\-shadow\-red\ value
+Red component of the shadow color (0.0 - 1.0, default 0).
+.TP
+.BI \-\-shadow\-green\ value
+Green component of the shadow color (0.0 - 1.0, default 0).
+.TP
+.BI \-\-shadow\-blue\ value
+Blue component of the shadow color (0.0 - 1.0, default 0).
 .SH BUGS
+When frame transparency (\fB\-e\fP) is combined with rounded corners
+(\fB\-R\fP), the corners are hard-edged: the frame opacity path composites
+rectangular frame strips and does not apply the anti-aliased corner mask.
+.PP
 Bugs may be reported via the litecompmgr project's issue tracker.
 .SH AUTHORS
 xcompmgr, originally written by Keith Packard, with contributions from

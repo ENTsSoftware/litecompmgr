@@ -4,6 +4,7 @@
 
 extern Atom atom_opacity;
 extern Atom atom_win_type;
+extern Atom atom_wm_class;
 extern Atom atom_pixmap;
 extern Atom atom_wm_state;
 extern Atom atom_net_frame_extents;

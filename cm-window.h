@@ -54,6 +54,7 @@ typedef enum {
 
 typedef struct _win {
   struct _win *next;
+  struct _win *hash_next; /* next entry in the Window-id hash chain */
   Window id;
 #if HAS_NAME_WINDOW_PIXMAP
   Pixmap pixmap;
@@ -65,6 +66,13 @@ typedef struct _win {
 #endif
   int mode;
   int damaged;
+  /* Damage events are queued here and flushed once per paint, instead of
+     issuing XDamageSubtract()/region requests for every event. */
+#define MAX_PENDING_DAMAGE 8
+  XRectangle pending_damage[MAX_PENDING_DAMAGE];
+  int npending_damage;
+  XserverRegion pending_damage_region; /* overflow path */
+  Bool pending_full_damage;
   Damage damage;
   Picture picture;
   /* Snapshot of the last visible content, used for fade-out after the
@@ -80,6 +88,7 @@ typedef struct _win {
   unsigned int alpha_pict_value;
   Picture alpha_border_pict;
   Picture shadow_pict;
+  XRenderPictFormat *format; /* cached visual format */
   XserverRegion border_size;
   XserverRegion extents;
   /* Anti-aliased rounded-corner mask (A8, window sized). */
@@ -96,10 +105,13 @@ typedef struct _win {
   int shadow_height;
   unsigned int opacity;
   Bool excluded; /* WM_CLASS in the effect blacklist: no fades/corners/shadows */
+  Bool class_checked; /* WM_CLASS has been queried for this window */
   bool userdefined_opacity; // Do not set inactive opacity, if the client requests a custom
   hiddentype hidden_type;
   wintype window_type;
+  Bool wintype_known; /* window_type has been determined at least once */
   shadowtype shadow_type;
+  Bool extents_dirty; /* w->extents must be recomputed on the next paint */
   unsigned long damage_sequence; /* sequence when damage was created */
   Bool destroyed;
   Bool content_gone; /* client subwindow vanished: draw the snapshot */
@@ -124,6 +136,8 @@ extern win *list;
 
 win* find_win(Window id);
 win* find_win_any_parent(Window w);
+void win_hash_insert(win *w);
+void win_hash_remove(win *w);
 
 bool win_state_is_hidden(Window window);
 bool win_is_client(Window window);

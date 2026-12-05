@@ -1,9 +1,10 @@
 #pragma once
 
 #include <sys/time.h>
+#include <time.h>
 #include <string.h>
 
-extern time_t _program_start_secs;
+extern struct timespec _program_start_time;
 
 #define likely(x)       __builtin_expect(!!(x), 1)
 #define unlikely(x)     __builtin_expect(!!(x), 0)
@@ -21,10 +22,10 @@ do { ACCESS_ONCE(x) = (val); } while (0)
    painting (or park its event loop for weeks). */
 static inline long long
 get_time_in_milliseconds() {
-  struct timeval tv;
-  gettimeofday(&tv, NULL);
-  return (long long)(tv.tv_sec - _program_start_secs) * 1000
-       + tv.tv_usec / 1000;
+  struct timespec tv;
+  clock_gettime(CLOCK_MONOTONIC, &tv);
+  return (long long)(tv.tv_sec - _program_start_time.tv_sec) * 1000
+       + (tv.tv_nsec - _program_start_time.tv_nsec) / 1000000;
 }
 
 // normalize double to range 0-1

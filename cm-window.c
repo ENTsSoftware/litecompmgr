@@ -69,9 +69,53 @@ static bool win_has_atom(Window window, Atom atom){
 }
 
 
+#define WIN_HASH_SIZE 1024
+
+static win *win_hash[WIN_HASH_SIZE];
+
+static unsigned int
+win_hash_index(Window id) {
+  id ^= id >> 17;
+  id *= 0xed5ad4bbUL;
+  id ^= id >> 11;
+  return (unsigned int)(id % WIN_HASH_SIZE);
+}
+
+void
+win_hash_insert(win *w) {
+  unsigned int idx = win_hash_index(w->id);
+  win **p = &win_hash[idx];
+
+  /* XIDs are reused; drop a stale entry for the same id first. */
+  while (*p) {
+    if ((*p)->id == w->id) {
+      *p = (*p)->hash_next;
+      break;
+    }
+    p = &(*p)->hash_next;
+  }
+  w->hash_next = win_hash[idx];
+  win_hash[idx] = w;
+}
+
+void
+win_hash_remove(win *w) {
+  unsigned int idx = win_hash_index(w->id);
+  win **p = &win_hash[idx];
+
+  while (*p) {
+    if (*p == w) {
+      *p = w->hash_next;
+      w->hash_next = NULL;
+      return;
+    }
+    p = &(*p)->hash_next;
+  }
+}
+
 win* find_win(Window id) {
   win *w;
-  for (w = list; w; w = w->next) {
+  for (w = win_hash[win_hash_index(id)]; w; w = w->hash_next) {
     if (w->id == id && !w->destroyed)
       return w;
   }

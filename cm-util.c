@@ -1,4 +1,4 @@
 
 #include "cm-util.h"
 
-time_t _program_start_secs = 0;
+struct timespec _program_start_time = {0, 0};

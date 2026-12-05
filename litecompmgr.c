@@ -67,9 +67,32 @@ Display *dpy;
 Picture black_picture;
 Picture cshadow_picture;
 Picture root_tile;
+/* One alpha picture for all windows with a translucent frame: the frame
+   opacity is global, so per-window pixmaps only duplicated the same mask. */
+Picture frame_alpha_picture;
+
+/* Shared shadows: identical (size, type, opacity) shadows are reused by
+   several windows instead of rasterizing and uploading the same A8 image
+   again.  Pictures are reference counted; an entry is only evicted when it
+   is no longer used by any window. */
+static Picture shadow_picture(Display *dpy, double opacity, shadowtype shadow_type,
+                              int width, int height, int *wp, int *hp);
+static void shadow_picture_release(Display *dpy, Picture picture);
+
+/* Shared 1x1 opacity masks, keyed by the 16-bit alpha value.  Windows hold a
+   reference to the cached Picture instead of owning a private pixmap. */
+static void alpha_picture_release(Display *dpy, Picture picture);
+static void flush_pending_damage(Display *dpy, XserverRegion region);
+
 XserverRegion all_damage;
 XserverRegion g_xregion_tmp;
 XserverRegion g_saved_damage;
+/* Background region for the root prepaint: the damage area minus the inner
+   rectangles of opaque solid windows.  Keeping the window borders in this
+   region gives the anti-aliased rounded-corner mask something to blend with
+   without filling the whole screen twice. */
+XserverRegion g_bg_region;
+XserverRegion g_bg_tmp;
 Bool all_damage_is_dirty;
 Bool clip_changed;
 #if HAS_NAME_WINDOW_PIXMAP
@@ -83,6 +106,28 @@ Bool synchronize;
 int composite_opcode;
 static Bool g_paint_ignore_region_is_dirty = True;
 
+/* Damage rectangles collected from XDamageNotify events, translated to root
+   coordinates.  They replace the synchronous XFixesFetchRegion() call in the
+   paint path; a non-damage source (configure, map, property, ...) clears the
+   valid flag so the region is not used when it would be incomplete. */
+#define MAX_DAMAGE_RECTS 64
+static XRectangle g_damage_rects[MAX_DAMAGE_RECTS];
+static int g_ndamage_rects;
+static Bool g_damage_rects_valid;
+/* A non-damage source (or rectangle overflow) makes the cache incomplete
+   for the current frame; filtering must stay off until the next paint. */
+static Bool g_damage_rects_disabled;
+
+/* Interned root background atoms, so PropertyNotify does not call
+   XInternAtom() for every event. */
+static Atom root_bg_atoms[3];
+
+/* During the initial add_win() loop the children are passed in stacking
+   order, so each new window belongs directly after the previous one.
+   Tracking that tail avoids the O(n^2) list scan at startup. */
+static Bool g_startup_building;
+static win *g_startup_tail;
+
 Atom win_type[NUM_WINTYPES];
 double win_type_opacity[NUM_WINTYPES];
 Bool win_type_shadow[NUM_WINTYPES];
@@ -90,6 +135,7 @@ Bool win_type_fade[NUM_WINTYPES];
 
 
 #define OPAQUE 0xffffffff
+#define LITECOMPMGR_VERSION "0.8.0"
 
 conv *gaussian_map;
 
@@ -112,21 +158,24 @@ determine_mode(Display *dpy, win *w);
 static bool
 is_gtk_frame_extent(Display *dpy, Window w);
 
+#if CAN_DO_USABLE
 static double
 get_opacity_percent(Display *dpy, win *w);
+#endif
+static uint
+win_suggest_opacity(win *w, bool *is_userdefined);
 static void
 do_configure_win(Display *dpy, win* w);
 static void
 set_paint_ignore_region_dirty(void);
+static void
+damage_rects_invalidate(void);
 
 static XserverRegion
 win_extents(Display *dpy, win *w);
 
 static void
-rebuild_shadow(Display *dpy, win *w);
-
-static void
-update_fade_snapshot(Display *dpy, win *w);
+update_fade_snapshot(Display *dpy, win *w, XRectangle *damage);
 
 int shadow_radius = 12;
 int shadow_offset_x = -15;
@@ -147,9 +196,13 @@ static void
 add_exclude_class(const char *name) {
   char **n = realloc(exclude_classes,
       (n_exclude_classes + 1) * sizeof(*n));
+  char *copy;
+
   if (!n) return;
+  copy = strdup(name);
+  if (!copy) return;
   exclude_classes = n;
-  exclude_classes[n_exclude_classes++] = strdup(name);
+  exclude_classes[n_exclude_classes++] = copy;
 }
 
 static Bool
@@ -181,6 +234,10 @@ double frame_opacity = 0;
 int corner_radius = 8;
 #define MAX_CORNER_RADIUS 64
 
+/* Upper bound for -r.  Larger radii overflow the gaussian map size
+   calculation and allocate unreasonably large shadow caches. */
+#define MAX_SHADOW_RADIUS 128
+
 /* Minimum interval between fade-snapshot refreshes.  High-frequency damage
    (scrolling, animations) would otherwise re-scale the whole window on
    every damage event.  Capped at one frame of content, so the snapshot is
@@ -191,6 +248,8 @@ int corner_radius = 8;
    streams (scrolling, video) otherwise repaint on every event batch; one
    frame of merging bounds the added latency. */
 #define PAINT_MIN_INTERVAL_MS 16
+/* Configure-driven paints are cheap to coalesce; 8ms still feels live. */
+#define CONFIGURE_MIN_INTERVAL_MS 8
 
 #define INACTIVE_OPACITY \
 (unsigned long)((double)inactive_opacity * OPAQUE)
@@ -296,10 +355,20 @@ set_fade(Display *dpy, win *w, double start,
   f->callback = callback;
   w->opacity = f->cur * OPAQUE;
 
-
-  determine_mode(dpy, w);
-
-  rebuild_shadow(dpy, w);
+  {
+    int old_mode = w->mode;
+    determine_mode(dpy, w);
+    if (w->mode != old_mode) w->extents_dirty = True;
+    /* The shadow of an opaque window does not depend on its opacity.
+       Only rebuild it when the mode (and thus the shadow opacity scale)
+       may have changed. */
+    if (w->shadow && (w->mode != WINDOW_SOLID || old_mode != WINDOW_SOLID)) {
+      shadow_picture_release(dpy, w->shadow);
+      w->shadow = None;
+      w->extents_dirty = True;
+      win_extents(dpy, w);
+    }
+  }
 
   /* fading windows need to be drawn, mark
      them as damaged.  when a window maps,
@@ -369,13 +438,21 @@ run_fades(Display *dpy) {
       }
     }
 
-    determine_mode(dpy, w);
+    {
+      int old_mode = w->mode;
+      determine_mode(dpy, w);
+      if (w->mode != old_mode) w->extents_dirty = True;
 
-    if (w->shadow) {
-      // rebuild the shadow
-      XRenderFreePicture(dpy, w->shadow);
-      w->shadow = None;
-      win_extents(dpy, w);
+      /* The shadow of an opaque window does not depend on w->opacity, so
+         rebuilding it on every fade step only re-uploads an identical
+         pixmap.  Rebuild when the mode (and therefore the shadow's opacity
+         scaling) may have changed. */
+      if (w->shadow && (w->mode != WINDOW_SOLID || old_mode != WINDOW_SOLID)) {
+        shadow_picture_release(dpy, w->shadow);
+        w->shadow = None;
+        w->extents_dirty = True;
+        win_extents(dpy, w);
+      }
     }
 
     /* Must do this last as it might
@@ -693,8 +770,8 @@ make_shadow(Display *dpy, double opacity,
 }
 
 static Picture
-shadow_picture(Display *dpy, double opacity, shadowtype shadow_type,
-               int width, int height, int *wp, int *hp) {
+shadow_picture_create(Display *dpy, double opacity, shadowtype shadow_type,
+                      int width, int height, int *wp, int *hp) {
   XImage *shadowImage;
   Pixmap shadowPixmap;
   Picture shadow_picture;
@@ -740,6 +817,100 @@ shadow_picture(Display *dpy, double opacity, shadowtype shadow_type,
   return shadow_picture;
 }
 
+/* ---- shared shadow cache -------------------------------------------- */
+
+#define SHADOW_CACHE_MAX 16
+
+typedef struct {
+  Picture picture;
+  int out_w, out_h;
+  int width, height;
+  shadowtype type;
+  int opacity_q;             /* opacity quantized to 0..255 */
+  unsigned refs;
+  unsigned long stamp;
+} shadow_cache_entry;
+
+static shadow_cache_entry shadow_cache[SHADOW_CACHE_MAX];
+static int shadow_cache_count;
+static unsigned long shadow_cache_tick;
+
+static Picture
+shadow_picture(Display *dpy, double opacity, shadowtype shadow_type,
+               int width, int height, int *wp, int *hp) {
+  int opacity_q;
+  int i;
+  int free_slot = -1;
+  unsigned long oldest = ~0UL;
+  Picture picture;
+
+  opacity_q = (int)(opacity * 255.0 + 0.5);
+  if (opacity_q < 0) opacity_q = 0;
+  if (opacity_q > 255) opacity_q = 255;
+
+  for (i = 0; i < shadow_cache_count; i++) {
+    shadow_cache_entry *e = &shadow_cache[i];
+    if (e->picture && e->width == width && e->height == height
+        && e->type == shadow_type && e->opacity_q == opacity_q) {
+      e->refs++;
+      e->stamp = ++shadow_cache_tick;
+      *wp = e->out_w;
+      *hp = e->out_h;
+      return e->picture;
+    }
+  }
+
+  /* Find an unused entry to replace; reuse an empty slot first. */
+  for (i = 0; i < SHADOW_CACHE_MAX; i++) {
+    if (shadow_cache[i].picture == None) {
+      free_slot = i;
+      break;
+    }
+    if (shadow_cache[i].refs == 0 && shadow_cache[i].stamp < oldest) {
+      oldest = shadow_cache[i].stamp;
+      free_slot = i;
+    }
+  }
+
+  picture = shadow_picture_create(dpy, (double)opacity_q / 255.0,
+                                  shadow_type, width, height, wp, hp);
+  if (!picture) return None;
+
+  if (free_slot >= 0) {
+    if (shadow_cache[free_slot].picture) {
+      XRenderFreePicture(dpy, shadow_cache[free_slot].picture);
+    } else {
+      shadow_cache_count++;
+    }
+    shadow_cache[free_slot].picture = picture;
+    shadow_cache[free_slot].out_w = *wp;
+    shadow_cache[free_slot].out_h = *hp;
+    shadow_cache[free_slot].width = width;
+    shadow_cache[free_slot].height = height;
+    shadow_cache[free_slot].type = shadow_type;
+    shadow_cache[free_slot].opacity_q = opacity_q;
+    shadow_cache[free_slot].refs = 1;
+    shadow_cache[free_slot].stamp = ++shadow_cache_tick;
+  }
+  /* If every slot is still referenced, use an uncached picture.  It is
+     freed by shadow_picture_release() when its last user drops it. */
+
+  return picture;
+}
+
+static void
+shadow_picture_release(Display *dpy, Picture picture) {
+  int i;
+  if (!picture) return;
+  for (i = 0; i < shadow_cache_count; i++) {
+    if (shadow_cache[i].picture == picture) {
+      if (shadow_cache[i].refs > 0) shadow_cache[i].refs--;
+      return;
+    }
+  }
+  XRenderFreePicture(dpy, picture);
+}
+
 Picture
 solid_picture(Display *dpy, Bool argb, double a,
               double r, double g, double b) {
@@ -780,6 +951,16 @@ static void
 paint_root(Display *dpy) {
   if (!root_tile) {
     root_tile = root_create_tile();
+  }
+
+  /* Without a root tile there is no wallpaper to sample.  Fill black
+     instead of compositing with a None source (an X Render BadPicture
+     error) so the rest of the frame is still usable. */
+  if (!root_tile) {
+    XRenderColor black = { 0, 0, 0, 0xffff };
+    XRenderFillRectangle(dpy, PictOpSrc, root_buffer, &black,
+                         0, 0, root_width, root_height);
+    return;
   }
 
   XRenderComposite(
@@ -828,15 +1009,6 @@ static bool shadow_should_render(shadowtype t){
   }
   assert(false);
   return false;
-}
-
-static void
-rebuild_shadow(Display *dpy, win *w) {
-  if (w->shadow) {
-    XRenderFreePicture(dpy, w->shadow);
-    w->shadow = None;
-    win_extents(dpy, w);
-  }
 }
 
 static void
@@ -921,13 +1093,12 @@ win_extents(Display *dpy, win *w) {
 static XserverRegion
 border_size(Display *dpy, win *w) {
   XserverRegion border;
-  XWindowAttributes a;
 
   /* Prefer the real window shape while the window exists.  Once it is gone
      (during a fade-out) fall back to the cached rectangle, since the shape
-     request would fail and return an invalid region. */
-  set_ignore(dpy, NextRequest(dpy));
-  if (XGetWindowAttributes(dpy, w->id, &a)) {
+     request would fail.  Use the cached attributes instead of another
+     synchronous XGetWindowAttributes() round-trip. */
+  if (!w->destroyed) {
     set_ignore(dpy, NextRequest(dpy));
     border = XFixesCreateRegionFromWindow(dpy, w->id, WindowRegionBounding);
     set_ignore(dpy, NextRequest(dpy));
@@ -1001,6 +1172,8 @@ init_corner_templates(Display *dpy) {
     XFreeGC(dpy, gc);
     XDestroyImage(img);
     corner_pics[i] = XRenderCreatePicture(dpy, pm, fmt, 0, NULL);
+    if (!corner_pics[i])
+      fprintf(stderr, "Cannot create rounded-corner picture\n");
     XFreePixmap(dpy, pm);
   }
 }
@@ -1092,6 +1265,15 @@ update_rounded_mask(Display *dpy, win *w) {
   if (w->window_type == WINTYPE_DOCK || w->window_type == WINTYPE_DESKTOP)
     return;
 
+  /* Without all four templates the mask would keep opaque corners while
+     the rounded region cuts them out, letting lower windows show through
+     an opaque window.  Disable rounded corners instead. */
+  {
+    int ci;
+    for (ci = 0; ci < 4; ci++)
+      if (!corner_pics[ci]) return;
+  }
+
   wd = w->a.width + w->a.border_width * 2;
   ht = w->a.height + w->a.border_width * 2;
   if (wd <= 0 || ht <= 0 || wd < 2 * r || ht < 2 * r) return;
@@ -1109,8 +1291,15 @@ update_rounded_mask(Display *dpy, win *w) {
 
     w->rounded_mask_pixmap = XCreatePixmap(
         dpy, DefaultRootWindow(dpy), mw, mh, 8);
+    if (!w->rounded_mask_pixmap)
+      return;
     w->rounded_mask_picture = XRenderCreatePicture(
         dpy, w->rounded_mask_pixmap, fmt, 0, NULL);
+    if (!w->rounded_mask_picture) {
+      XFreePixmap(dpy, w->rounded_mask_pixmap);
+      w->rounded_mask_pixmap = None;
+      return;
+    }
 
     white.red = white.green = white.blue = white.alpha = 0xffff;
     XRenderFillRectangle(dpy, PictOpSrc, w->rounded_mask_picture,
@@ -1121,6 +1310,8 @@ update_rounded_mask(Display *dpy, win *w) {
       for (ci = 0; ci < 4; ci++) {
         int cx = (ci & 1) ? mw - mr : 0;
         int cy = (ci & 2) ? mh - mr : 0;
+        if (!corner_pics[ci])
+          continue;
         XRenderComposite(dpy, PictOpSrc, corner_pics[ci], None,
             w->rounded_mask_picture, 0, 0, 0, 0, cx, cy, mr, mr);
       }
@@ -1202,14 +1393,20 @@ get_frame_extents(win* w,
   //   fprintf(stderr, "YES, HAS FOCUS: 0x%lx\n", client_window);
   // }
 
+  /* Frame extents are only used to avoid compositing translucency over the
+     window manager frame.  Without -e they are dead weight: skip the
+     property round-trip entirely (hidden-state detection above still runs). */
+  if (frame_opacity == 0.0)
+    return;
+
   result = XGetWindowProperty(
     dpy, client_window, atom_net_frame_extents,
     0L, 4L, False, AnyPropertyType,
     &type, &format, &nitems, &after,
     (unsigned char **)&data);
 
-  if (result == Success && format == 32) {
-    if (nitems == 4 && after == 0) {
+  if (result == Success && data != NULL) {
+    if (format == 32 && nitems == 4 && after == 0) {
       extents = (long *)data;
       *left =
         (unsigned int)extents[0];
@@ -1262,57 +1459,129 @@ win_paint_needed(win* w, CompRect* ignore_reg){
     // (s. e.g. xfce4-screenshooter
     // screenshooter-capture.c::get_rectangle_screenshot_composited )
     if (w->a.map_state != IsViewable || w->destroyed || w->opacity != OPAQUE ||
-        w->a.override_redirect || w->mode == WINDOW_ARGB){
-      /* ARGB windows may contain translucent content, so they must not be
-         treated as opaque occluders of the windows below them. */
+        w->a.override_redirect || w->mode == WINDOW_ARGB ||
+        HAS_FRAME_OPACITY(w)) {
+      /* ARGB windows may contain translucent content, and a translucent
+         frame leaves only the body opaque: neither may hide the windows
+         below them. */
       return True;
     }
     CompRect w_rect = {.x1 = w->a.x, .y1 = w->a.y,
                    .x2 = w->a.x + w->a.width, .y2 = w->a.y + w->a.height,
                    .w = w->a.width , .h = w->a.height };
+
+    /* Rounded corners are cut out of an otherwise opaque window.  Only the
+       inner rectangle is known to be covered; shrinking the claimed area
+       avoids skipping a window that is visible through a corner. */
+    if (corner_radius > 0 && !w->excluded
+        && w->window_type != WINTYPE_DOCK
+        && w->window_type != WINTYPE_DESKTOP) {
+      int r = corner_radius;
+      if (r > w_rect.w / 2) r = w_rect.w / 2;
+      if (r > w_rect.h / 2) r = w_rect.h / 2;
+      if (r > 0) {
+        w_rect.x1 += r;
+        w_rect.y1 += r;
+        w_rect.x2 -= r;
+        w_rect.y2 -= r;
+        w_rect.w -= 2 * r;
+        w_rect.h -= 2 * r;
+      }
+    }
     return rect_paint_needed(ignore_reg, &w_rect);
 }
 
-/* Maintain a reusable 1x1 alpha mask for the window opacity.  Recreating
-   it every fade frame costs several X requests; refilling one pixel does
-   not, and the value is only uploaded when the opacity changes. */
-static void
-update_alpha_pict(Display *dpy, win *w) {
-  XRenderPictFormat *fmt;
-  XRenderColor c;
+/* ---- shared opacity masks ------------------------------------------- */
 
-  if (w->opacity == OPAQUE) {
-    if (w->alpha_pict) {
-      XRenderFreePicture(dpy, w->alpha_pict);
-      w->alpha_pict = None;
-      w->alpha_pict_value = 0xffffffff;
+#define ALPHA_CACHE_MAX 32
+
+typedef struct {
+  Picture picture;
+  unsigned short value;
+  unsigned refs;
+  unsigned long stamp;
+} alpha_cache_entry;
+
+static alpha_cache_entry alpha_cache[ALPHA_CACHE_MAX];
+static int alpha_cache_count;
+static unsigned long alpha_cache_tick;
+
+static Picture
+alpha_picture_acquire(Display *dpy, unsigned short alpha) {
+  int i;
+  int slot = -1;
+  unsigned long oldest = ~0UL;
+  Picture picture;
+
+  for (i = 0; i < alpha_cache_count; i++) {
+    if (alpha_cache[i].picture && alpha_cache[i].value == alpha) {
+      alpha_cache[i].refs++;
+      alpha_cache[i].stamp = ++alpha_cache_tick;
+      return alpha_cache[i].picture;
     }
-    return;
   }
 
-  if (!w->alpha_pict) {
-    fmt = XRenderFindStandardFormat(dpy, PictStandardA8);
-    if (!fmt) return;
-    w->alpha_pixmap = XCreatePixmap(dpy, DefaultRootWindow(dpy), 1, 1, 8);
-    if (!w->alpha_pixmap) return;
-    {
-      XRenderPictureAttributes rpa;
-      rpa.repeat = True;
-      w->alpha_pict = XRenderCreatePicture(
-          dpy, w->alpha_pixmap, fmt, CPRepeat, &rpa);
+  for (i = 0; i < ALPHA_CACHE_MAX; i++) {
+    if (alpha_cache[i].picture == None) { slot = i; break; }
+    if (alpha_cache[i].refs == 0 && alpha_cache[i].stamp < oldest) {
+      oldest = alpha_cache[i].stamp;
+      slot = i;
     }
-    if (!w->alpha_pict) {
-      XFreePixmap(dpy, w->alpha_pixmap);
-      w->alpha_pixmap = None;
+  }
+
+  picture = solid_picture(dpy, False, (double)alpha / 65535.0, 0, 0, 0);
+  if (!picture) return None;
+
+  if (slot >= 0) {
+    if (alpha_cache[slot].picture) {
+      XRenderFreePicture(dpy, alpha_cache[slot].picture);
+    } else {
+      alpha_cache_count++;
+    }
+    alpha_cache[slot].picture = picture;
+    alpha_cache[slot].value = alpha;
+    alpha_cache[slot].refs = 1;
+    alpha_cache[slot].stamp = ++alpha_cache_tick;
+  }
+  /* If all entries are in use, return an uncached mask; release frees it. */
+  return picture;
+}
+
+static void
+alpha_picture_release(Display *dpy, Picture picture) {
+  int i;
+  if (!picture) return;
+  for (i = 0; i < alpha_cache_count; i++) {
+    if (alpha_cache[i].picture == picture) {
+      if (alpha_cache[i].refs > 0) alpha_cache[i].refs--;
       return;
     }
   }
+  XRenderFreePicture(dpy, picture);
+}
 
-  c.red = c.green = c.blue = 0;
-  c.alpha = (unsigned short)((double)w->opacity / OPAQUE * 0xffff);
-  if (w->alpha_pict_value == c.alpha) return;
-  XRenderFillRectangle(dpy, PictOpSrc, w->alpha_pict, &c, 0, 0, 1, 1);
-  w->alpha_pict_value = c.alpha;
+/* Attach the cached opacity mask that matches w->opacity. */
+static void
+update_alpha_pict(Display *dpy, win *w) {
+  unsigned short alpha;
+
+  if (w->opacity == OPAQUE) {
+    if (w->alpha_pict) {
+      alpha_picture_release(dpy, w->alpha_pict);
+      w->alpha_pict = None;
+    }
+    w->alpha_pict_value = 0xffffffff;
+    return;
+  }
+
+  alpha = (unsigned short)((double)w->opacity / OPAQUE * 0xffff);
+  if (w->alpha_pict && w->alpha_pict_value == alpha) return;
+  if (w->alpha_pict) {
+    alpha_picture_release(dpy, w->alpha_pict);
+    w->alpha_pict = None;
+  }
+  w->alpha_pict = alpha_picture_acquire(dpy, alpha);
+  w->alpha_pict_value = w->alpha_pict ? alpha : 0xffffffff;
 }
 
 static void
@@ -1322,26 +1591,38 @@ paint_all(Display *dpy, XserverRegion region) {
   Bool ignore_region_is_dirty = g_paint_ignore_region_is_dirty;
   g_paint_ignore_region_is_dirty = False;
 
+  /* Fold queued XDamage events into the paint region and clear XDamage
+     once per window instead of once per event. */
+  flush_pending_damage(dpy, region);
+
+  /* Windows with shadows are painted whenever their shadow overlaps the
+     damage, but their shadow extent may be larger than the event area.
+     Include it so the root background under the shadow is refreshed;
+     otherwise a static window shadowed by a moving window is composited
+     over its previous shadow every frame and slowly turns black. */
+  for (w = list; w; w = w->next) {
+    if (!w->destroyed && w->a.map_state == IsViewable
+        && w->shadow && shadow_should_render(w->shadow_type)
+        && w->extents)
+      XFixesUnionRegion(dpy, region, region, w->extents);
+  }
+
   /* Keep a copy of the original damage: the paint loops below modify the
      region, but the screen copy at the end must use the untouched set. */
   XFixesCopyRegion(dpy, g_saved_damage, region);
 
-  /* Damage rectangles, used to skip windows that do not intersect them.
-     Pointless with a single visible window, so fetch only when there are
-     several (avoids one synchronous round-trip in the common single case). */
+  /* Damage rectangles collected from the damage events.  This avoids the
+     synchronous XFixesFetchRegion() round-trip in the paint path. */
   int ndmg_rects = 0;
   XRectangle *dmg_rects = NULL;
-  {
-    int nvis = 0;
-    win *tw;
-    for (tw = list; tw; tw = tw->next) {
-      if (tw->a.map_state == IsViewable) nvis++;
-    }
-    /* Only worth the synchronous round-trip when there are enough windows
-       for the intersection test to skip a significant number of draws. */
-    if (nvis > 8) {
-      dmg_rects = XFixesFetchRegion(dpy, region, &ndmg_rects);
-    }
+  /* Rounded-corner bands are collected and uploaded in chunks instead of
+     one XFixesSetRegion/UnionRegion pair per window. */
+  XRectangle bg_rings[256];
+  int nbg_rings = 0;
+  Bool bg_added = False;
+  if (g_damage_rects_valid && !g_damage_rects_disabled) {
+    dmg_rects = g_damage_rects;
+    ndmg_rects = g_ndamage_rects;
   }
 
 #if MONITOR_REPAINT
@@ -1352,15 +1633,87 @@ paint_all(Display *dpy, XserverRegion region) {
       dpy, root, root_width, root_height,
       DefaultDepth(dpy, g_screen));
 
+    if (!rootPixmap) {
+      fprintf(stderr, "Cannot create root buffer pixmap\n");
+      exit(1);
+    }
+
     root_buffer = XRenderCreatePicture(dpy, rootPixmap,
       XRenderFindVisualFormat(dpy, DefaultVisual(dpy, g_screen)),
       0, 0);
 
     XFreePixmap(dpy, rootPixmap);
+    if (!root_buffer) {
+      fprintf(stderr, "Cannot create root buffer picture\n");
+      exit(1);
+    }
   }
 #endif
 
-  XFixesSetPictureClipRegion(dpy, root_picture, 0, 0, region);
+  /* Opaque solid windows are painted before the root background below,
+     because the root fill is clipped to the region those windows leave
+     uncovered.  A rounded window's anti-aliased border, however, is
+     composited with PictOpOver and must already have background pixels.
+     Collect just those border bands and paint the root there first; the
+     rest of the damage is filled after the solid windows.  This avoids
+     filling the whole screen twice while keeping the corners correct even
+     when a lower opaque window covers them. */
+  XFixesSetRegion(dpy, g_bg_region, NULL, 0);
+  for (w = list; w; w = w->next) {
+    int bx, by, bwd, bht, rr;
+    XRectangle ring[4];
+
+    if (w->destroyed || w->a.map_state != IsViewable
+        || w->mode != WINDOW_SOLID || HAS_FRAME_OPACITY(w))
+      continue;
+    if (w->excluded || corner_radius <= 0
+        || w->window_type == WINTYPE_DOCK
+        || w->window_type == WINTYPE_DESKTOP)
+      continue;
+
+    win_outer_rect(w, &bx, &by, &bwd, &bht);
+    rr = corner_radius;
+    if (bwd <= 0 || bht <= 0 || rr * 2 >= bwd || rr * 2 >= bht)
+      continue;
+
+    if (dmg_rects) {
+      int ri, hit = 0;
+      for (ri = 0; ri < ndmg_rects; ri++) {
+        if (bx < dmg_rects[ri].x + dmg_rects[ri].width
+            && bx + bwd > dmg_rects[ri].x
+            && by < dmg_rects[ri].y + dmg_rects[ri].height
+            && by + bht > dmg_rects[ri].y) {
+          hit = 1;
+          break;
+        }
+      }
+      if (!hit) continue;
+    }
+
+    ring[0] = (XRectangle){ bx, by, bwd, rr };
+    ring[1] = (XRectangle){ bx, by + bht - rr, bwd, rr };
+    ring[2] = (XRectangle){ bx, by + rr, rr, bht - 2 * rr };
+    ring[3] = (XRectangle){ bx + bwd - rr, by + rr, rr, bht - 2 * rr };
+
+    if (nbg_rings + 4 > (int)(sizeof(bg_rings) / sizeof(bg_rings[0]))) {
+      XFixesSetRegion(dpy, g_bg_tmp, bg_rings, nbg_rings);
+      XFixesUnionRegion(dpy, g_bg_region, g_bg_region, g_bg_tmp);
+      nbg_rings = 0;
+    }
+    memcpy(&bg_rings[nbg_rings], ring, sizeof(ring));
+    nbg_rings += 4;
+    bg_added = True;
+  }
+  if (nbg_rings > 0) {
+    XFixesSetRegion(dpy, g_bg_tmp, bg_rings, nbg_rings);
+    XFixesUnionRegion(dpy, g_bg_region, g_bg_region, g_bg_tmp);
+  }
+  /* Only the damaged part of the bands needs painting. */
+  XFixesIntersectRegion(dpy, g_bg_region, g_bg_region, region);
+  if (bg_added) {
+    XFixesSetPictureClipRegion(dpy, root_buffer, 0, 0, g_bg_region);
+    paint_root(dpy);
+  }
 
 #if MONITOR_REPAINT
   XRenderComposite(
@@ -1447,7 +1800,11 @@ paint_all(Display *dpy, XserverRegion region) {
       if (w->pixmap) draw = w->pixmap;
 #endif
 
-      format = XRenderFindVisualFormat(dpy, w->a.visual);
+      format = w->format;
+      if (!format) {
+        format = XRenderFindVisualFormat(dpy, w->a.visual);
+        w->format = format;
+      }
       if (likely(format)) {
         pa.subwindow_mode = IncludeInferiors;
         w->picture = XRenderCreatePicture(
@@ -1455,11 +1812,19 @@ paint_all(Display *dpy, XserverRegion region) {
       }
     }
 
+    /* No live picture means there is nothing valid to composite this frame.
+       Keep the window in the list so a later damage event can retry.  A
+       fading-out window may already have lost its live picture but still
+       have a snapshot, so let it reach the selection below. */
+    if (!w->picture && !w->destroyed && w->a.map_state == IsViewable
+        && !w->content_gone)
+      continue;
+
     /* Seed the fade-out snapshot for windows that may never receive
        another damage event (static windows). */
     if (unlikely(!w->fade_picture || w->snapshot_stale)) {
       w->snapshot_stale = False;
-      update_fade_snapshot(dpy, w);
+      update_fade_snapshot(dpy, w, NULL);
     }
 
     /* (Re)create the rounded-corner mask/region on first paint after a
@@ -1480,16 +1845,18 @@ paint_all(Display *dpy, XserverRegion region) {
     Picture picture = (w->destroyed || w->a.map_state != IsViewable || w->content_gone)
         ? (w->fade_picture ? w->fade_picture : w->picture)
         : w->picture;
+    if (!picture) continue;
 
 #if DEBUG_REPAINT
     printf(" 0x%x", w->id);
 #endif
 
-    if (clip_changed && !w->destroyed && w->a.map_state == IsViewable) {
+    if (w->extents_dirty && !w->destroyed && w->a.map_state == IsViewable) {
       /* border_size follows the window: it is rebuilt on a size change
          (do_configure_win) and translated on a move, so restacking or
          repainting does not require a new shape query. */
       win_extents(dpy, w);
+      w->extents_dirty = False;
     }
 
     if (!w->border_size) {
@@ -1504,6 +1871,7 @@ paint_all(Display *dpy, XserverRegion region) {
 
     if (unlikely(!w->extents)) {
       win_extents(dpy, w);
+      w->extents_dirty = False;
     }
 
     if (w->mode == WINDOW_SOLID && !HAS_FRAME_OPACITY(w)) {
@@ -1525,7 +1893,11 @@ paint_all(Display *dpy, XserverRegion region) {
       XFixesSetPictureClipRegion(dpy, root_buffer, 0, 0, region);
 
       set_ignore(dpy, NextRequest(dpy));
-      XFixesSubtractRegion(dpy, region, region, w->border_size);
+      /* Subtract the visible shape, not the whole rectangle: the corner
+         cut-outs must stay in the damage region so windows below can be
+         painted there. */
+      XFixesSubtractRegion(dpy, region, region,
+        (w->rounded && w->rounded_mask_picture) ? w->rounded : w->border_size);
 
       if (w->rounded_mask_picture) {
         XRenderComposite(
@@ -1540,11 +1912,22 @@ paint_all(Display *dpy, XserverRegion region) {
       }
     }
 
+    /* Only windows that actually draw in the second pass need their clip
+       region copied: opaque solid windows without shadow or translucent
+       frame were fully painted above. */
+    Bool needs_trans = (w->mode != WINDOW_SOLID || HAS_FRAME_OPACITY(w)
+      || (w->shadow && cshadow_picture
+          && shadow_should_render(w->shadow_type)));
+    if (!needs_trans)
+      continue;
+
     XFixesCopyRegion(dpy, w->border_clip, region);
-    /* The hard-edged region is only needed while fading: at full opacity
+    /* The hard-edged region is only needed while fading (where the opacity
+       mask is required) and for translucent frames (which bypass the
+       anti-aliased mask path).  At full opacity without frame transparency
        the anti-aliased mask handles the corners, and intersecting here
        would cut away its edge pixels. */
-    if (w->rounded && w->opacity != OPAQUE) {
+    if (w->rounded && (w->opacity != OPAQUE || HAS_FRAME_OPACITY(w))) {
       XFixesIntersectRegion(dpy, w->border_clip, w->border_clip, w->rounded);
     }
 
@@ -1552,24 +1935,38 @@ paint_all(Display *dpy, XserverRegion region) {
     t = w;
   }
 
+  /* The solid windows have consumed their parts of the damage region.  What
+     remains is background that no opaque window painted, plus the rounded
+     bands that were pre-filled above.  Fill the former with the root; the
+     latter must not be touched again or the anti-aliased edges would be
+     overwritten. */
+  XFixesSubtractRegion(dpy, region, region, g_bg_region);
+  XFixesSetPictureClipRegion(dpy, root_buffer, 0, 0, region);
+  paint_root(dpy);
+
 #if DEBUG_REPAINT
   printf("\n");
   fflush(stdout);
 #endif
-
-  XFixesSetPictureClipRegion(dpy,
-    root_buffer, 0, 0, region);
-  paint_root(dpy);
 
   for (w = t; w; w = w->prev_trans) {
     Picture picture = (w->destroyed || w->a.map_state != IsViewable || w->content_gone)
         ? (w->fade_picture ? w->fade_picture : w->picture)
         : w->picture;
 
+    if (!picture) continue;
+
+    /* Update the opacity mask first: if it cannot be created, skip the
+       whole window, including its shadow, instead of leaving an orphaned
+       shadow behind. */
+    update_alpha_pict(dpy, w);
+    if (w->opacity != OPAQUE && !w->alpha_pict) continue;
+
     XFixesSetPictureClipRegion(dpy,
       root_buffer, 0, 0, w->border_clip);
 
-    if(shadow_should_render(w->shadow_type)) {
+    if (w->shadow && cshadow_picture
+        && shadow_should_render(w->shadow_type)) {
       /* The shadow extends past the window; clip it to the area outside
          the window so it cannot darken the window itself. */
       if (w->border_size) {
@@ -1585,10 +1982,16 @@ paint_all(Display *dpy, XserverRegion region) {
         w->shadow_width, w->shadow_height);
     }
 
-    update_alpha_pict(dpy, w);
-    if (HAS_FRAME_OPACITY(w) && !w->alpha_border_pict) {
-      w->alpha_border_pict = solid_picture(
-        dpy, False, frame_opacity, 0, 0, 0);
+    /* The frame opacity is global: one alpha picture is shared by every
+       window instead of allocating an identical mask per window. */
+    if (HAS_FRAME_OPACITY(w)) {
+      if (!frame_alpha_picture) {
+        frame_alpha_picture = solid_picture(
+          dpy, False, frame_opacity, 0, 0, 0);
+      }
+      /* Do not composite the frame with a None mask: that would silently
+         turn the requested translucent frame into a fully opaque one. */
+      if (!frame_alpha_picture) continue;
     }
 
     if (w->mode != WINDOW_SOLID || HAS_FRAME_OPACITY(w)) {
@@ -1632,22 +2035,22 @@ paint_all(Display *dpy, XserverRegion region) {
 
         /* top */
         XRenderComposite(
-          dpy, PictOpOver, picture, w->alpha_border_pict, root_buffer,
+          dpy, PictOpOver, picture, frame_alpha_picture, root_buffer,
           0, 0, 0, 0, x, y, wid, t);
 
         /* left */
         XRenderComposite(
-          dpy, PictOpOver, picture, w->alpha_border_pict, root_buffer,
+          dpy, PictOpOver, picture, frame_alpha_picture, root_buffer,
           0, t, 0, t, x, y + t, l, hei - t);
 
         /* bottom */
         XRenderComposite(
-          dpy, PictOpOver, picture, w->alpha_border_pict, root_buffer,
+          dpy, PictOpOver, picture, frame_alpha_picture, root_buffer,
           l, hei - b, l, hei - b, x + l, y + hei - b, wid - l - r, b);
 
         /* right */
         XRenderComposite(
-          dpy, PictOpOver, picture, w->alpha_border_pict, root_buffer,
+          dpy, PictOpOver, picture, frame_alpha_picture, root_buffer,
           wid - r, t, wid - r, t, x + wid - r, y + t, r, hei - t);
 
         /* body */
@@ -1658,16 +2061,25 @@ paint_all(Display *dpy, XserverRegion region) {
     }
   }
 
-    if (dmg_rects) XFree(dmg_rects);
+  /* All damage accumulated so far has been consumed into this frame (or
+     was skipped because the window is fully occluded); it is safe to reset
+     the flags.  Without this, every window that ever received damage stayed
+     damaged forever and the dmg_rects intersection test never filtered
+     anything. */
+  for (w = list; w; w = w->next)
+    w->damaged = 0;
 
 #if ! MONITOR_REPAINT
     XFixesSetPictureClipRegion(dpy, root_buffer, 0, 0, g_saved_damage);
     XRenderComposite(
       dpy, PictOpSrc, root_buffer, None,
-      root_picture, 0, 0, 0, 0,
-      0, 0, root_width, root_height);
-    XFixesSetPictureClipRegion(dpy, root_buffer, 0, 0, None);
+      root_picture, 0, 0, 0, 0, 0, 0,
+      root_width, root_height);
 #endif // ! MONITOR_REPAINT
+
+  g_ndamage_rects = 0;
+  g_damage_rects_valid = False;
+  g_damage_rects_disabled = False;
 }
 
 static void
@@ -1697,7 +2109,9 @@ add_damage_if_hidden_changed(Window window, bool is_reparent_event) {
     return;
   }
   w->hidden_type = hidden_type;
+  w->extents_dirty = True;
   if(w->extents){
+    damage_rects_invalidate();
     add_damage(dpy, w->extents);
   }
   clip_changed = True;
@@ -1705,27 +2119,78 @@ add_damage_if_hidden_changed(Window window, bool is_reparent_event) {
 }
 
 static void
-repair_win(Display *dpy, win *w) {
-  XserverRegion parts;
+queue_damage(Display *dpy, win *w, XRectangle *area) {
+  XRectangle r;
 
-  if (!w->damaged) {
-    parts = win_extents(dpy, w);
-    set_ignore(dpy, NextRequest(dpy));
-    XDamageSubtract(dpy, w->damage, None, None);
-  } else {
-    parts = g_xregion_tmp;
-    set_ignore(dpy, NextRequest(dpy));
-    XDamageSubtract(dpy, w->damage, None, parts);
-    XFixesTranslateRegion(dpy, parts,
-      w->a.x + w->a.border_width,
-      w->a.y + w->a.border_width);
-  }
-
-  add_damage(dpy, parts);
+  if (!w->damaged) w->pending_full_damage = True;
   w->damaged = 1;
 
-  if (w->picture) {
-    update_fade_snapshot(dpy, w);
+  r.x = area->x + w->a.x + w->a.border_width;
+  r.y = area->y + w->a.y + w->a.border_width;
+  r.width = area->width;
+  r.height = area->height;
+
+  /* Make check_paint() notice the event before the queued region is
+     flushed.  Only the first event needs to seed all_damage. */
+  if (!all_damage_is_dirty) {
+    XserverRegion one = XFixesCreateRegion(dpy, &r, 1);
+    XFixesCopyRegion(dpy, all_damage, one);
+    XFixesDestroyRegion(dpy, one);
+    all_damage_is_dirty = True;
+  }
+
+  if (w->pending_damage_region) {
+    XserverRegion one = XFixesCreateRegion(dpy, &r, 1);
+    XFixesUnionRegion(dpy, w->pending_damage_region,
+                      w->pending_damage_region, one);
+    XFixesDestroyRegion(dpy, one);
+  } else if (w->npending_damage < MAX_PENDING_DAMAGE) {
+    w->pending_damage[w->npending_damage++] = r;
+  } else {
+    XserverRegion one;
+    w->pending_damage_region = XFixesCreateRegion(
+        dpy, w->pending_damage, MAX_PENDING_DAMAGE);
+    one = XFixesCreateRegion(dpy, &r, 1);
+    XFixesUnionRegion(dpy, w->pending_damage_region,
+                      w->pending_damage_region, one);
+    XFixesDestroyRegion(dpy, one);
+    w->npending_damage = 0;
+  }
+}
+
+/* Merge queued damage into the paint region and clear the XDamage object
+   once per window.  Must run before paint_all() copies the region. */
+static void
+flush_pending_damage(Display *dpy, XserverRegion region) {
+  win *w;
+
+  for (w = list; w; w = w->next) {
+    Bool had = False;
+
+    if (w->pending_damage_region) {
+      XFixesUnionRegion(dpy, region, region, w->pending_damage_region);
+      XFixesDestroyRegion(dpy, w->pending_damage_region);
+      w->pending_damage_region = None;
+      had = True;
+    } else if (w->npending_damage > 0) {
+      XserverRegion tmp = XFixesCreateRegion(
+          dpy, w->pending_damage, w->npending_damage);
+      XFixesUnionRegion(dpy, region, region, tmp);
+      XFixesDestroyRegion(dpy, tmp);
+      w->npending_damage = 0;
+      had = True;
+    }
+
+    if (w->pending_full_damage) {
+      if (w->extents) XFixesUnionRegion(dpy, region, region, w->extents);
+      w->pending_full_damage = False;
+      had = True;
+    }
+
+    if (had && w->damage != None) {
+      set_ignore(dpy, NextRequest(dpy));
+      XDamageSubtract(dpy, w->damage, None, None);
+    }
   }
 }
 
@@ -1735,7 +2200,7 @@ get_wintype_prop(Display * dpy, Window w) {
   Atom actual;
   int format;
   unsigned long n, left, off;
-  unsigned char *data;
+  unsigned char *data = NULL;
 
   off = 0;
 
@@ -1748,31 +2213,38 @@ get_wintype_prop(Display * dpy, Window w) {
 
     if (unlikely(result != Success)) break;
 
-    if (likely(data != None) && format == 32 && n >= 1) {
-      int i;
-      for (i = 1; i < NUM_WINTYPES; ++i) {
-        Atom a;
-        memcpy(&a, data, sizeof(Atom));
-        if (a == win_type[i]) {
-          /* known type */
-          XFree((void *) data);
-          return i;
+    if (data != NULL) {
+      if (likely(format == 32 && n >= 1)) {
+        int i;
+        for (i = 1; i < NUM_WINTYPES; ++i) {
+          Atom a;
+          memcpy(&a, data, sizeof(Atom));
+          if (a == win_type[i]) {
+            /* known type */
+            XFree((void *) data);
+            return i;
+          }
         }
       }
       XFree((void *) data);
+      data = NULL;
     }
     ++off;
-  } while (left >= 4);
+  } while (left > 0);
 
   return WINTYPE_UNKNOWN;
 }
 
 static wintype
-determine_wintype(Display *dpy, Window w, Window top) {
+determine_wintype(Display *dpy, Window w, Window top, int depth) {
   Window root_return, parent_return;
   Window *children = NULL;
   unsigned int nchildren, i;
   wintype type;
+
+  /* A pathological tree should not turn every new window into a deep
+     recursive XQueryTree walk. */
+  if (depth <= 0) return (w == top) ? WINTYPE_NORMAL : WINTYPE_UNKNOWN;
 
   type = get_wintype_prop(dpy, w);
   if (type != WINTYPE_UNKNOWN) return type;
@@ -1784,7 +2256,7 @@ determine_wintype(Display *dpy, Window w, Window top) {
   }
 
   for (i = 0; i < nchildren; i++) {
-    type = determine_wintype(dpy, children[i], top);
+    type = determine_wintype(dpy, children[i], top, depth - 1);
     if (type != WINTYPE_UNKNOWN) goto free_out;
   }
 
@@ -1815,7 +2287,10 @@ map_win(Display *dpy, Window id,
   w->a.map_state = IsViewable;
   w->content_gone = False;
   w->snapshot_stale = False;
-  w->window_type = determine_wintype(dpy, w->id, w->id);
+  if (!w->wintype_known) {
+    w->window_type = determine_wintype(dpy, w->id, w->id, 8);
+    w->wintype_known = True;
+  }
 
   if (! w->border_clip) {
     w->border_clip = XFixesCreateRegion(dpy, 0, 0);
@@ -1827,8 +2302,21 @@ map_win(Display *dpy, Window id,
   XSelectInput(dpy, id, PropertyChangeMask | FocusChangeMask
       | SubstructureNotifyMask);
 
-  // this causes problems for inactive transparency
-  //w->opacity = get_opacity_prop(dpy, w, OPAQUE);
+  /*
+   * WM_CLASS is usually set after the window is created but before it is
+   * mapped, so the check done in add_win() (at CreateNotify time) normally
+   * runs too early.  Re-check it now that the client has had a chance to
+   * set the property.
+   */
+  if (!w->class_checked) {
+    w->excluded = win_is_excluded(dpy, id);
+    w->class_checked = True;
+  }
+
+  // apply the opacity property (and per-type defaults such as -m) before
+  // determining the paint mode; otherwise newly mapped windows stay fully
+  // opaque until the property changes again or a fade starts.
+  w->opacity = win_suggest_opacity(w, &w->userdefined_opacity);
 
   determine_mode(dpy, w);
 
@@ -1844,11 +2332,12 @@ map_win(Display *dpy, Window id,
      mapped again (menus, input-method candidate windows) would otherwise
      show a stale frame until its next repaint.  The fade below also needs
      a damage source to advance even if the window never repaints. */
+  damage_rects_invalidate();
   add_damage(dpy, win_extents(dpy, w));
 
   if (fade && win_type_fade[w->window_type] && !w->excluded) {
     set_fade(
-      dpy, w, 0, get_opacity_percent(dpy, w),
+      dpy, w, 0, (double)w->opacity / OPAQUE,
       fade_in_step, 0, True, True);
   }
 
@@ -1870,6 +2359,7 @@ finish_unmap_win(Display *dpy, win *w) {
 #endif
 
   if (w->extents != None) {
+    damage_rects_invalidate();
     add_damage(dpy, w->extents);
   }
 
@@ -1890,12 +2380,16 @@ finish_unmap_win(Display *dpy, win *w) {
   }
 
   if (w->alpha_pict) {
-    XRenderFreePicture(dpy, w->alpha_pict);
+    alpha_picture_release(dpy, w->alpha_pict);
     w->alpha_pict = None;
   }
   if (w->alpha_pixmap) {
     XFreePixmap(dpy, w->alpha_pixmap);
     w->alpha_pixmap = None;
+  }
+  if (w->alpha_border_pict) {
+    XRenderFreePicture(dpy, w->alpha_border_pict);
+    w->alpha_border_pict = None;
   }
   w->alpha_pict_value = 0xffffffff;
 
@@ -1927,7 +2421,7 @@ finish_unmap_win(Display *dpy, win *w) {
   }
 
   if (w->shadow) {
-    XRenderFreePicture(dpy, w->shadow);
+    shadow_picture_release(dpy, w->shadow);
     w->shadow = None;
   }
 
@@ -1940,7 +2434,7 @@ finish_unmap_win(Display *dpy, win *w) {
    snapshot whenever the window repaints preserves the last real contents
    for the fade-out. */
 static void
-update_fade_snapshot(Display *dpy, win *w) {
+update_fade_snapshot(Display *dpy, win *w, XRectangle *damage) {
   int wd, ht, mw, mh;
   XRenderPictFormat *format;
   XRenderPictureAttributes pa;
@@ -1995,7 +2489,11 @@ update_fade_snapshot(Display *dpy, win *w) {
   }
 
   if (!w->fade_pixmap) {
-    format = XRenderFindVisualFormat(dpy, w->a.visual);
+    format = w->format;
+    if (!format) {
+      format = XRenderFindVisualFormat(dpy, w->a.visual);
+      w->format = format;
+    }
     if (!format) return;
     w->fade_pixmap = XCreatePixmap(dpy, DefaultRootWindow(dpy),
         mw, mh, w->a.depth);
@@ -2028,8 +2526,32 @@ update_fade_snapshot(Display *dpy, win *w) {
      own use of w->picture comes later on the wire, after the reset. */
   XRenderSetPictureTransform(dpy, w->picture, &up);
   XRenderSetPictureFilter(dpy, w->picture, "bilinear", NULL, 0);
-  XRenderComposite(dpy, PictOpSrc, w->picture, None, w->fade_picture,
-      0, 0, 0, 0, 0, 0, mw, mh);
+  if (damage && damage->width > 0 && damage->height > 0
+      && (damage->x > 0 || damage->y > 0
+          || damage->width < wd || damage->height < ht)) {
+    /* Only copy the damaged part of the window into the half-resolution
+       snapshot.  Round up the right/bottom edges so a one-pixel damage
+       strip still updates the snapshot pixel that covers it. */
+    XRectangle sr;
+    sr.x = damage->x / 2;
+    sr.y = damage->y / 2;
+    sr.width = (damage->x + damage->width + 1) / 2 - sr.x;
+    sr.height = (damage->y + damage->height + 1) / 2 - sr.y;
+    if (sr.x < 0) { sr.width += sr.x; sr.x = 0; }
+    if (sr.y < 0) { sr.height += sr.y; sr.y = 0; }
+    if (sr.x + sr.width > mw) sr.width = mw - sr.x;
+    if (sr.y + sr.height > mh) sr.height = mh - sr.y;
+    if (sr.width > 0 && sr.height > 0) {
+      XFixesSetRegion(dpy, g_bg_tmp, &sr, 1);
+      XFixesSetPictureClipRegion(dpy, w->fade_picture, 0, 0, g_bg_tmp);
+      XRenderComposite(dpy, PictOpSrc, w->picture, None, w->fade_picture,
+          0, 0, 0, 0, 0, 0, mw, mh);
+      XFixesSetPictureClipRegion(dpy, w->fade_picture, 0, 0, None);
+    }
+  } else {
+    XRenderComposite(dpy, PictOpSrc, w->picture, None, w->fade_picture,
+        0, 0, 0, 0, 0, 0, mw, mh);
+  }
   XRenderSetPictureTransform(dpy, w->picture, &identity);
   XRenderSetPictureFilter(dpy, w->picture, "nearest", NULL, 0);
 }
@@ -2107,14 +2629,16 @@ get_opacity_prop(Display *dpy, win *w, unsigned int def) {
   int format;
   unsigned long n, left;
 
-  unsigned char *data;
+  unsigned char *data = NULL;
   int result = XGetWindowProperty(
     dpy, w->id, atom_opacity, 0L, 1L, False,
     XA_CARDINAL, &actual, &format, &n, &left, &data);
 
-  if (result == Success && data != NULL && format == 32 && n >= 1) {
-    unsigned int i;
-    memcpy(&i, data, sizeof(unsigned int));
+  if (result == Success && data != NULL) {
+    unsigned int i = def;
+    if (format == 32 && n >= 1) {
+      memcpy(&i, data, sizeof(unsigned int));
+    }
     XFree((void *)data);
     return i;
   }
@@ -2128,6 +2652,7 @@ get_opacity_prop(Display *dpy, win *w, unsigned int def) {
  * otherwise: the value
 */
 
+#if CAN_DO_USABLE
 static double
 get_opacity_percent(Display *dpy, win *w) {
   double def = win_type_opacity[w->window_type];
@@ -2136,6 +2661,7 @@ get_opacity_percent(Display *dpy, win *w) {
 
   return opacity * 1.0 / OPAQUE;
 }
+#endif
 
 static void
 determine_mode(Display *dpy, win *w) {
@@ -2146,16 +2672,14 @@ determine_mode(Display *dpy, win *w) {
 
   /* alpha_pict is reused by update_alpha_pict (1x1 mask, refilled). */
 
-  if (w->alpha_border_pict) {
-    XRenderFreePicture(dpy, w->alpha_border_pict);
-    w->alpha_border_pict = None;
-  }
-
-
   if (w->a.class == InputOnly) {
     format = 0;
   } else {
-    format = XRenderFindVisualFormat(dpy, w->a.visual);
+    format = w->format;
+    if (!format) {
+      format = XRenderFindVisualFormat(dpy, w->a.visual);
+      w->format = format;
+    }
   }
 
   if (format && format->type == PictTypeDirect
@@ -2170,6 +2694,7 @@ determine_mode(Display *dpy, win *w) {
   w->mode = mode;
 
   if (w->extents) {
+    damage_rects_invalidate();
     add_damage(dpy, w->extents);
   }
 }
@@ -2183,12 +2708,14 @@ set_opacity(Display *dpy, win *w, unsigned long opacity) {
       (double)w->opacity / OPAQUE,
       fade_out_step, 0, True, False);
   } else {
+    int old_mode = w->mode;
     w->opacity = opacity;
     determine_mode(dpy, w);
-    if (w->shadow) {
-      // rebuild the shadow
-      XRenderFreePicture(dpy, w->shadow);
+    if (w->mode != old_mode) w->extents_dirty = True;
+    if (w->shadow && (w->mode != WINDOW_SOLID || old_mode != WINDOW_SOLID)) {
+      shadow_picture_release(dpy, w->shadow);
       w->shadow = None;
+      w->extents_dirty = True;
       win_extents(dpy, w);
     }
   }
@@ -2212,7 +2739,10 @@ add_win(Display *dpy, Window id, Window prev) {
 
   if (unlikely(!new)) return;
 
-  if (prev) {
+  if (g_startup_building && g_startup_tail
+      && g_startup_tail->id == prev) {
+    p = &g_startup_tail->next;
+  } else if (prev) {
     for (p = &list; *p; p = &(*p)->next) {
       if ((*p)->id == prev && !(*p)->destroyed)
         break;
@@ -2233,6 +2763,9 @@ add_win(Display *dpy, Window id, Window prev) {
   new->pixmap = None;
 #endif
   new->picture = None;
+  new->format = (new->a.class == InputOnly) ? NULL :
+                XRenderFindVisualFormat(dpy, new->a.visual);
+  new->extents_dirty = True;
 
   if (new->a.class == InputOnly) {
     // we used calloc, so no need to set zeroes
@@ -2278,12 +2811,10 @@ add_win(Display *dpy, Window id, Window prev) {
 
   new->next = *p;
   *p = new;
-
-  new->excluded = win_is_excluded(dpy, id);
+  win_hash_insert(new);
+  if (g_startup_building) g_startup_tail = new;
 
   if (new->a.map_state == IsViewable) {
-    new->window_type = determine_wintype(dpy, id, id);
-    new->opacity = win_suggest_opacity(new, &new->userdefined_opacity);
     /* Do not fade windows that are already mapped when the compositor
        starts: their first paint would use opacity 0 and a static window
        may never produce the damage that advances the fade.  New windows
@@ -2350,7 +2881,7 @@ do_configure_win(Display *dpy, win* w){
 #endif
 
     if (w->shadow) {
-      XRenderFreePicture(dpy, w->shadow);
+      shadow_picture_release(dpy, w->shadow);
       w->shadow = None;
     }
   }
@@ -2386,6 +2917,7 @@ do_configure_win(Display *dpy, win* w){
 #endif
       ) {
     // both, the old and new window position/size are damaged.
+    damage_rects_invalidate();
     if (likely(w->extents != None)) {
       add_damage(dpy, w->extents);
     }
@@ -2393,6 +2925,7 @@ do_configure_win(Display *dpy, win* w){
   }
 
   clip_changed = True;
+  w->extents_dirty = True;
   w->a.override_redirect = ce->override_redirect;
   w->configure_size_changed = false;
   set_paint_ignore_region_dirty();
@@ -2420,7 +2953,8 @@ handle_ConfigureNotify(Display *dpy, XConfigureEvent *ce) {
   // invalidates the pixmap, so remember any resize event.
   g_configure_needed = True;
   w->need_configure = True;
-  if (w->a.width != ce->width || w->a.height != ce->height) {
+  if (w->a.width != ce->width || w->a.height != ce->height
+      || w->a.border_width != ce->border_width) {
     w->configure_size_changed = true;
   }
 
@@ -2438,7 +2972,13 @@ circulate_win(Display *dpy, XCirculateEvent *ce) {
   if (!w) return;
 
   if (ce->place == PlaceOnTop) {
-    new_above = list->id;
+    win *top = list;
+    while (top && top->destroyed) top = top->next;
+    /* Already on top (or nothing else is managed): nothing to do.  Without
+       this, restack_win() would unhook w and then never find new_above,
+       inserting it at the bottom. */
+    if (!top || top == w) return;
+    new_above = top->id;
   } else {
     new_above = None;
   }
@@ -2457,7 +2997,7 @@ finish_destroy_win(Display *dpy, Window id) {
       *prev = w->next;
 
       if (w->alpha_pict) {
-        XRenderFreePicture(dpy, w->alpha_pict);
+        alpha_picture_release(dpy, w->alpha_pict);
         w->alpha_pict = None;
       }
 
@@ -2473,7 +3013,7 @@ finish_destroy_win(Display *dpy, Window id) {
 
       /* fix leak, from freedesktop repo */
       if (w->shadow) {
-        XRenderFreePicture (dpy, w->shadow);
+        shadow_picture_release(dpy, w->shadow);
         w->shadow = None;
       }
 
@@ -2493,6 +3033,11 @@ finish_destroy_win(Display *dpy, Window id) {
         XFixesDestroyRegion(dpy, w->extents);
         w->extents = None;
       }
+      if (w->pending_damage_region) {
+        XFixesDestroyRegion(dpy, w->pending_damage_region);
+        w->pending_damage_region = None;
+      }
+      win_hash_remove(w);
       free(w);
       break;
     }
@@ -2574,7 +3119,38 @@ damage_win(Display *dpy, XDamageNotifyEvent *de) {
 
   if (w->usable)
 #endif
-    repair_win(dpy, w);
+  {
+    queue_damage(dpy, w, &de->area);
+    if (w->picture) update_fade_snapshot(dpy, w, &de->area);
+  }
+
+  if (!g_damage_rects_disabled) {
+    if (!g_damage_rects_valid) {
+      g_ndamage_rects = 0;
+      g_damage_rects_valid = True;
+    }
+    if (g_ndamage_rects < MAX_DAMAGE_RECTS) {
+      g_damage_rects[g_ndamage_rects].x =
+        de->area.x + w->a.x + w->a.border_width;
+      g_damage_rects[g_ndamage_rects].y =
+        de->area.y + w->a.y + w->a.border_width;
+      g_damage_rects[g_ndamage_rects].width = de->area.width;
+      g_damage_rects[g_ndamage_rects].height = de->area.height;
+      g_ndamage_rects++;
+    } else {
+      /* Too many rectangles: fall back to no client-side filtering rather
+         than growing the array or scanning hundreds of rectangles. */
+      g_damage_rects_valid = False;
+      g_damage_rects_disabled = True;
+    }
+  }
+}
+
+static void
+damage_rects_invalidate(void) {
+  g_damage_rects_valid = False;
+  g_ndamage_rects = 0;
+  g_damage_rects_disabled = True;
 }
 
 static int
@@ -2642,6 +3218,7 @@ error(Display *dpy, XErrorEvent *ev) {
 static void
 expose_root(Display *dpy, Window root, XRectangle *rects, int nrects) {
   XFixesSetRegion(dpy, g_xregion_tmp, rects, nrects);
+  damage_rects_invalidate();
   add_damage(dpy, g_xregion_tmp);
 }
 
@@ -2712,9 +3289,28 @@ ev_window(XEvent *ev) {
 }
 #endif
 
+/* Parse a floating point option and clamp it to [0,1].  Invalid values
+   (including NaN/infinity) fall back to the supplied default. */
+static double
+parse_unit_double(const char *arg, double fallback) {
+  char *end;
+  double v = strtod(arg, &end);
+  if (end == arg || *end != '\0' || !isfinite(v)) return fallback;
+  return normalize_d(v);
+}
+
+static int
+parse_shadow_radius(const char *arg) {
+  char *end;
+  long r = strtol(arg, &end, 10);
+  if (end == arg || *end != '\0' || r < 0) return 12;
+  if (r > MAX_SHADOW_RADIUS) return MAX_SHADOW_RADIUS;
+  return (int)r;
+}
+
 void
 usage(char *program, int exitcode) {
-  fprintf(stderr, "%s v0.6.1\n", program);
+  fprintf(stderr, "%s v%s\n", program, LITECOMPMGR_VERSION);
   fprintf(stderr, "usage: %s [options]\n", program);
 
   fprintf(stderr,
@@ -2758,7 +3354,10 @@ usage(char *program, int exitcode) {
     --shadow-green value
     Green color value of shadow (0.0 - 1.0, defaults to 0).
     --shadow-blue value
-    Blue color value of shadow (0.0 - 1.0, defaults to 0).)SOMERANDOMTEXT"
+    Blue color value of shadow (0.0 - 1.0, defaults to 0).
+    --exclude-class=class
+    Disable all effects for windows whose WM_CLASS matches.
+    May be given multiple times.)SOMERANDOMTEXT"
   );
   fprintf(stderr, "\n");
 
@@ -2841,7 +3440,7 @@ static long long configure_time = 0;
 static void
 check_paint(Display *dpy){
   if(unlikely(g_configure_needed)){
-    const int EVERY_MILISEC = 2;
+    const int EVERY_MILISEC = CONFIGURE_MIN_INTERVAL_MS;
     if(!configure_timer_started){
       // Not strictly necessary to paint now, but until we run, the
       // configured window has already been moving/resizing for a (short)
@@ -2885,15 +3484,15 @@ main(int argc, char **argv) {
 
   XEvent ev;
   Window root_return, parent_return;
-  Window *children;
-  unsigned int nchildren;
+  Window *children = NULL;
+  unsigned int nchildren = 0;
   int i;
   XRectangle *expose_rects = 0;
   int size_expose = 0;
   int n_expose = 0;
   struct pollfd ufd;
   int p;
-  int composite_major, composite_minor;
+  int composite_major = 0, composite_minor = 0;
   double shadow_red = 0.0;
   double shadow_green = 0.0;
   double shadow_blue = 0.0;
@@ -2901,7 +3500,7 @@ main(int argc, char **argv) {
   int o;
   int longopt_idx;
   Bool no_dock_shadow = False;
-  _program_start_secs = time(NULL);
+  clock_gettime(CLOCK_MONOTONIC, &_program_start_time);
 
   if(!event_init()){
     exit(1);
@@ -2940,13 +3539,13 @@ main(int argc, char **argv) {
         }
         break;
       case 'I':
-        fade_in_step = atof(optarg);
+        fade_in_step = parse_unit_double(optarg, 0.08);
         if (fade_in_step <= 0) {
           fade_in_step = 0.01;
         }
         break;
       case 'O':
-        fade_out_step = atof(optarg);
+        fade_out_step = parse_unit_double(optarg, 0.08);
         if (fade_out_step <= 0) {
           fade_out_step = 0.01;
         }
@@ -2962,8 +3561,10 @@ main(int argc, char **argv) {
         no_dock_shadow = True;
         break;
       case 'm':
-        win_type_opacity[WINTYPE_DROPDOWN_MENU] = atof(optarg);
-        win_type_opacity[WINTYPE_POPUP_MENU] = atof(optarg);
+        win_type_opacity[WINTYPE_DROPDOWN_MENU] =
+          parse_unit_double(optarg, 1.0);
+        win_type_opacity[WINTYPE_POPUP_MENU] =
+          parse_unit_double(optarg, 1.0);
         break;
       case 'f':
         for (i = 1; i < NUM_WINTYPES; ++i) {
@@ -2977,10 +3578,10 @@ main(int argc, char **argv) {
         synchronize = True;
         break;
       case 'r':
-        shadow_radius = atoi(optarg);
+        shadow_radius = parse_shadow_radius(optarg);
         break;
       case 'o':
-        shadow_opacity = atof(optarg);
+        shadow_opacity = parse_unit_double(optarg, .75);
         break;
       case 'l':
         shadow_offset_x = atoi(optarg);
@@ -2989,10 +3590,10 @@ main(int argc, char **argv) {
         shadow_offset_y = atoi(optarg);
         break;
       case 'i':
-        inactive_opacity = (double)atof(optarg);
+        inactive_opacity = parse_unit_double(optarg, 0.0);
         break;
       case 'e':
-        frame_opacity = (double)atof(optarg);
+        frame_opacity = parse_unit_double(optarg, 0.0);
         break;
       case 'R':
         corner_radius = atoi(optarg);
@@ -3043,7 +3644,10 @@ main(int argc, char **argv) {
     exit(1);
   }
 
-  XCompositeQueryVersion(dpy, &composite_major, &composite_minor);
+  if (!XCompositeQueryVersion(dpy, &composite_major, &composite_minor)) {
+    fprintf(stderr, "Cannot query composite extension version\n");
+    exit(1);
+  }
 
 #if HAS_NAME_WINDOW_PIXMAP
   if (composite_major > 0 || composite_minor >= 2) {
@@ -3070,6 +3674,11 @@ main(int argc, char **argv) {
     "_NET_WM_WINDOW_OPACITY", False);
   atom_win_type = XInternAtom(dpy,
     "_NET_WM_WINDOW_TYPE", False);
+  atom_wm_class = XInternAtom(dpy,
+    "WM_CLASS", False);
+  root_bg_atoms[0] = XInternAtom(dpy, "_XROOTPMAP_ID", False);
+  root_bg_atoms[1] = XInternAtom(dpy, "_XSETROOT_ID", False);
+  root_bg_atoms[2] = None;
   atom_pixmap = XInternAtom(dpy,
     "PIXMAP", False);
   atom_wm_state = XInternAtom(dpy,
@@ -3123,6 +3732,10 @@ main(int argc, char **argv) {
   }
 
   black_picture = solid_picture(dpy, True, 1, 0, 0, 0);
+  if (!black_picture) {
+    fprintf(stderr, "Cannot create solid picture\n");
+    exit(1);
+  }
 
   // Allow for user-defined shadow color:
   if (!shadow_red && !shadow_green && !shadow_blue)
@@ -3130,6 +3743,8 @@ main(int argc, char **argv) {
   else
     cshadow_picture = solid_picture(dpy, True, 1,
         shadow_red, shadow_green, shadow_blue);
+  if (!cshadow_picture)
+    cshadow_picture = black_picture;
 
   init_corner_templates(dpy);
 
@@ -3137,6 +3752,13 @@ main(int argc, char **argv) {
   all_damage_is_dirty = False;
   g_xregion_tmp = XFixesCreateRegion(dpy, 0, 0);
   g_saved_damage = XFixesCreateRegion(dpy, 0, 0);
+  g_bg_region = XFixesCreateRegion(dpy, 0, 0);
+  g_bg_tmp = XFixesCreateRegion(dpy, 0, 0);
+  if (!all_damage || !g_xregion_tmp || !g_saved_damage
+      || !g_bg_region || !g_bg_tmp) {
+    fprintf(stderr, "Cannot create XFixes regions\n");
+    exit(1);
+  }
 
   clip_changed = True;
   XGrabServer(dpy);
@@ -3150,12 +3772,18 @@ main(int argc, char **argv) {
     | StructureNotifyMask
     | PropertyChangeMask);
 
-  XQueryTree(dpy, root, &root_return,
-    &parent_return, &children, &nchildren);
+  if (!XQueryTree(dpy, root, &root_return,
+      &parent_return, &children, &nchildren)) {
+    fprintf(stderr, "Cannot query root window children\n");
+    exit(1);
+  }
 
+  g_startup_building = True;
   for (i = 0; i < nchildren; i++) {
     add_win(dpy, children[i], i ? children[i-1] : None);
   }
+  g_startup_building = False;
+  g_startup_tail = NULL;
 
   XFree(children);
 
@@ -3175,7 +3803,7 @@ main(int argc, char **argv) {
     /*    dump_wins(); */
     do {
       if (!QLength(dpy)) {
-        long long timeout = (configure_timer_started) ? 2 : fade_timeout();
+        long long timeout = (configure_timer_started) ? CONFIGURE_MIN_INTERVAL_MS : fade_timeout();
         if (all_damage_is_dirty) {
           long long remain = PAINT_MIN_INTERVAL_MS
               - (get_time_in_milliseconds() - g_last_paint_ms);
@@ -3204,6 +3832,17 @@ main(int argc, char **argv) {
             }
             check_paint(dpy);
             break;
+          }
+          /* poll() may wake for a protocol reply that Xlib consumes without
+             producing an event.  Calling XNextEvent() then blocks until the
+             next real event, which stops fade timers.  Only enter the event
+             path when XPending() actually has an event queued. */
+          if (XPending(dpy) == 0) {
+            if (fades && fade_timeout() == 0) {
+              run_fades(dpy);
+            }
+            check_paint(dpy);
+            continue;
           }
         }
       }
@@ -3328,9 +3967,8 @@ main(int argc, char **argv) {
           }
           break;
         case PropertyNotify:
-          for (p = 0; root_background_props[p]; p++) {
-            if (ev.xproperty.atom ==
-                XInternAtom(dpy, root_background_props[p], False)) {
+          for (p = 0; root_bg_atoms[p]; p++) {
+            if (ev.xproperty.atom == root_bg_atoms[p]) {
               if (root_tile) {
                 XClearArea(dpy, root, 0, 0, 0, 0, True);
                 XRenderFreePicture(dpy, root_tile);
@@ -3353,6 +3991,47 @@ main(int argc, char **argv) {
             }
           } else if (ev.xproperty.atom == atom_net_wm_state) {
             add_damage_if_hidden_changed(ev.xproperty.window, false);
+          } else if (ev.xproperty.atom == atom_win_type) {
+            /* The type controls the default opacity, shadow and rounded
+               corner eligibility.  Recompute it here instead of on every
+               map. */
+            win *w = find_win(ev.xproperty.window);
+            if (w) {
+              w->window_type = determine_wintype(dpy, w->id, w->id, 8);
+              w->wintype_known = True;
+              w->shadow_type = SHADOW_UNKNOWN;
+              w->extents_dirty = True;
+              if (w->shadow) {
+                shadow_picture_release(dpy, w->shadow);
+                w->shadow = None;
+              }
+              if (!w->userdefined_opacity) {
+                w->opacity = win_suggest_opacity(w, &w->userdefined_opacity);
+              }
+              determine_mode(dpy, w);
+              if (w->extents) {
+                damage_rects_invalidate();
+                add_damage(dpy, w->extents);
+              }
+              set_paint_ignore_region_dirty();
+            }
+          } else if (ev.xproperty.atom == atom_wm_class) {
+            win *w = find_win(ev.xproperty.window);
+            if (w) {
+              w->excluded = win_is_excluded(dpy, w->id);
+              w->class_checked = True;
+              w->shadow_type = SHADOW_UNKNOWN;
+              if (w->shadow) {
+                shadow_picture_release(dpy, w->shadow);
+                w->shadow = None;
+              }
+              w->extents_dirty = True;
+              set_paint_ignore_region_dirty();
+              if (w->extents) {
+                damage_rects_invalidate();
+                add_damage(dpy, w->extents);
+              }
+            }
           }
           break;
         case SelectionClear:
