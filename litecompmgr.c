@@ -1979,6 +1979,12 @@ paint_all(Display *dpy, XserverRegion region) {
          the window so it cannot darken the window itself. */
       if (w->border_size) {
         XFixesSubtractRegion(dpy, g_xregion_tmp, w->extents, w->border_size);
+        /* Do not let a lower window's shadow paint over a higher opaque
+           window.  border_clip already has the higher solid windows
+           subtracted in paint order. */
+        if (w->border_clip)
+          XFixesIntersectRegion(dpy, g_xregion_tmp, g_xregion_tmp,
+                                w->border_clip);
         XFixesSetPictureClipRegion(dpy, root_buffer, 0, 0, g_xregion_tmp);
       } else {
         XFixesSetPictureClipRegion(dpy, root_buffer, 0, 0, w->extents);
@@ -2285,6 +2291,8 @@ get_opacity_prop(Display *dpy, win *w, unsigned int def);
 static void
 handle_ConfigureNotify(Display *dpy, XConfigureEvent *ce);
 
+static void sync_stack_order(Display *dpy);
+
 static void
 map_win(Display *dpy, Window id,
         unsigned long sequence, Bool fade) {
@@ -2342,6 +2350,11 @@ map_win(Display *dpy, Window id,
      a damage source to advance even if the window never repaints. */
   damage_rects_invalidate();
   add_damage(dpy, win_extents(dpy, w));
+
+  /* The X server has the new window on top; mirror that order before
+     starting its fade.  ConfigureNotify alone is not enough because WMs
+     wrap clients in helper windows that do not emit useful above values. */
+  if (!g_startup_building && !fades) sync_stack_order(dpy);
 
   if (fade && win_type_fade[w->window_type] && !w->excluded) {
     set_fade(
@@ -2836,6 +2849,94 @@ set_paint_ignore_region_dirty(void){
   g_paint_ignore_region_is_dirty = True;
 }
 
+/* Rebuild the managed list from the X server's current root stacking
+   order.  i3 (and other WMs) wrap clients in several unmapped/floating
+   helper windows, so trying to mirror ConfigureNotify.above one event at
+   a time is fragile and can leave a newly opened window below its parent
+   terminal.  XQueryTree returns root children bottom-to-top; walk it in
+   reverse to get our top-to-bottom paint order. */
+static void
+sync_stack_order(Display *dpy) {
+  Window rr, parent, *children = NULL;
+  unsigned int n = 0, i;
+  win *w, **order;
+  int m = 0, count = 0, j;
+
+  if (!XQueryTree(dpy, root, &rr, &parent, &children, &n)) return;
+  for (w = list; w; w = w->next) count++;
+
+  order = calloc((size_t)n + (size_t)count + 1, sizeof(*order));
+  if (!order) {
+    if (children) XFree(children);
+    return;
+  }
+
+  for (i = n; i > 0; i--) {
+    w = find_win(children[i - 1]);
+    if (!w) continue;
+    for (j = 0; j < m; j++) if (order[j] == w) break;
+    if (j == m) order[m++] = w;
+  }
+  for (w = list; w; w = w->next) {
+    for (j = 0; j < m; j++) if (order[j] == w) break;
+    if (j == m) order[m++] = w;
+  }
+
+  for (j = 0; j < m; j++)
+    order[j]->next = (j + 1 < m) ? order[j + 1] : NULL;
+  list = m ? order[0] : NULL;
+
+  free(order);
+  if (children) XFree(children);
+}
+
+/* Place w directly below the given sibling in the top-to-bottom list.
+   XConfigureEvent.above is the window immediately above w, or None when w
+   is at the top of the X stacking order.  The older restack_win() uses
+   "above" as the window w should be placed above, which is the opposite
+   direction and only fits the CirculateNotify paths. */
+static void
+restack_win_below(Display *dpy, win *w, Window above) {
+  Window old_above = w->next ? w->next->id : None;
+
+  if (old_above == above && (above != None || list == w))
+    return;
+
+  {
+    win **prev;
+
+    for (prev = &list; *prev; prev = &(*prev)->next) {
+      if (*prev == w) break;
+    }
+    if (!*prev) return;
+    *prev = w->next;
+  }
+
+  if (above == None) {
+    w->next = list;
+    list = w;
+    return;
+  }
+
+  {
+    win **prev;
+    for (prev = &list; *prev; prev = &(*prev)->next) {
+      if ((*prev)->id == above && !(*prev)->destroyed)
+        break;
+    }
+    if (*prev) {
+      w->next = (*prev)->next;
+      (*prev)->next = w;
+    } else {
+      /* The sibling may not be managed (e.g. an override-redirect or
+         unmapped window).  Falling back to the top is safer than dropping
+         the window to the bottom of the stack. */
+      w->next = list;
+      list = w;
+    }
+  }
+}
+
 void
 restack_win(Display *dpy, win *w, Window new_above) {
   Window old_above;
@@ -2956,10 +3057,19 @@ handle_ConfigureNotify(Display *dpy, XConfigureEvent *ce) {
     }
     return;
   }
-  // save the configure event for later. While on the one hand, we're only
-  // interested in the final position and size (after timeout), a change in size
-  // invalidates the pixmap, so remember any resize event.
-  g_configure_needed = True;
+  {
+    Bool stack_changed = (w->queue_configure.above != ce->above);
+    // save the configure event for later. While on the one hand, we're only
+    // interested in the final position and size (after timeout), a change in size
+    // invalidates the pixmap, so remember any resize event.
+    g_configure_needed = True;
+    if (stack_changed) {
+      if (!fades)
+        sync_stack_order(dpy);
+      else
+        restack_win_below(dpy, w, ce->above);
+    }
+  }
   w->need_configure = True;
   if (w->a.width != ce->width || w->a.height != ce->height
       || w->a.border_width != ce->border_width) {
@@ -2969,7 +3079,6 @@ handle_ConfigureNotify(Display *dpy, XConfigureEvent *ce) {
   w->queue_configure = *ce;
 
   // w->a.override_redirect = ce->override_redirect;
-  restack_win(dpy, w, ce->above);
 }
 
 static void
@@ -2991,7 +3100,10 @@ circulate_win(Display *dpy, XCirculateEvent *ce) {
     new_above = None;
   }
 
-  restack_win(dpy, w, new_above);
+  if (fades)
+    restack_win(dpy, w, new_above);
+  else
+    sync_stack_order(dpy);
   clip_changed = True;
 }
 
@@ -3805,6 +3917,7 @@ main(int argc, char **argv) {
                              .width=root_width , .height=root_height };
     XFixesSetRegion(dpy, g_xregion_tmp, &root_rect, 1);
     paint_all(dpy, g_xregion_tmp);
+    XFlush(dpy);
   }
 
   for (;;) {
