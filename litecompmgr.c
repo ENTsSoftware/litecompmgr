@@ -345,10 +345,14 @@ set_fade(Display *dpy, win *w, double start,
     /* Already at the target: complete immediately instead of spinning with
        an uninitialized step.  The callback may free the window, so finish
        here. */
-    f->callback = callback;
-    w->opacity = finish * OPAQUE;
-    determine_mode(dpy, w);
-    dequeue_fade(dpy, f);
+    {
+      void (*cb)(Display *dpy, win *w) = callback;
+      f->callback = callback;
+      w->opacity = finish * OPAQUE;
+      determine_mode(dpy, w);
+      dequeue_fade(dpy, f);
+      if (cb) cb(dpy, w);
+    }
     return;
   }
 
@@ -455,6 +459,10 @@ run_fades(Display *dpy) {
       }
     }
 
+    /* The opacity changed, so this window must be painted even if it is
+       unmapped and has no client damage: callbacks and paint both rely on
+       w->damaged to know that it is still part of the fade. */
+    w->damaged = 1;
     /* Must do this last as it might
        destroy f->w in callbacks */
     if (need_dequeue) dequeue_fade(dpy, f);
