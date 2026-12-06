@@ -28,8 +28,8 @@ per-frame compositing overhead.
   - damage-driven repaints with damage-region clipping;
   - window border regions are translated on moves and rebuilt only on size
     changes (no per-frame synchronous shape query);
-  - the per-frame `XFixesFetchRegion` round-trip is skipped below 9 visible
-    windows;
+  - damage is collected as rectangles and filtered client-side, so the
+    per-frame `XFixesFetchRegion` round-trip is gone;
   - paints are merged to at most one per 16 ms, `XFlush` instead of a
     blocking `XSync`;
   - snapshots are refreshed at most once per frame.
@@ -41,8 +41,19 @@ make
 sudo make install
 ```
 
-Dependencies: libx11, libxcomposite, libxdamage, libxfixes, libxrender
-(plus their pkg-config files).
+Dependencies: libx11 (including Xlib-XCB), libxcb (including xcb-present),
+libxcomposite, libxdamage, libxfixes, libxrender (plus their pkg-config
+files).
+
+## Testing
+
+```sh
+make check              # white-box unit tests, built with ASan/UBSan
+make check-integration  # headless Xvfb + X client workload (if Xvfb exists)
+```
+
+The integration test accepts `XVFB=/path/to/Xvfb` when the server binary is
+not on `PATH`.
 
 ## Usage
 
@@ -61,9 +72,11 @@ See `man litecompmgr` for all options.
 
 ## Known limitations
 
-- No vsync. The compositor uses a single full-screen buffer; syncing it to
-  the vertical blank (e.g. via XPresent) was tried and caused flicker, so it
-  is not used. Fast drags of large windows may show minor tearing.
+- While fades are active, completed frames are presented through the Present
+  extension (when available) so they are synchronized with the vertical
+  blank. Other repaints use a damage-clipped XRender blit and fast drags of
+  large windows may show minor tearing. Without Present (e.g. Xvfb) fades
+  fall back to a full-frame blit.
 - No blur, no window rules (per-class opacity/shadow/corner settings), no
   window animations. Use picom (GLX backend) if you need those.
 - Damage-driven paints are merged with a 16 ms interval; this bounds the

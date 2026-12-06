@@ -77,7 +77,7 @@ static Picture _create_background_pict(Pixmap pix, int depth)
   return XRenderCreatePicture(g_dpy, pix, renderformats[depth], CPRepeat, &pa);
 }
 
-bool root_init(){
+bool root_init(void){
   XRenderPictureAttributes pa;
   root_width = DisplayWidth(g_dpy, g_screen);
   root_height = DisplayHeight(g_dpy, g_screen);
@@ -96,7 +96,7 @@ bool root_init(){
 /// "error 143 (BadPicture) request 139 minor 8 serial 78698". If no valid
 /// background pixmap is found, we create one ourselves using DefaultVisual()
 /// and set a fixed solid background color.
-Picture root_create_tile() {
+Picture root_create_tile(void) {
   Picture picture;
   Atom actual_type;
   Pixmap pixmap;
@@ -123,7 +123,12 @@ Picture root_create_tile() {
     }
     if(actual_type == atom_pixmap
           && actual_format == 32 && nitems == 1) {
-      memcpy(&pixmap, prop, 4);
+      /* Xlib returns format-32 properties as an array of long.  Reading
+         only 4 bytes happens to work on little-endian LP64 but loses the
+         low half on big-endian. */
+      long value;
+      memcpy(&value, prop, sizeof(value));
+      pixmap = (Pixmap)value;
     }
     XFree(prop);
     pict_depth = _get_valid_pixmap_depth(pixmap);
@@ -146,11 +151,16 @@ Picture root_create_tile() {
   picture = _create_background_pict(pixmap, pict_depth);
 
   if (fill) {
-    XRenderColor  c;
-    c.red = c.green = c.blue = 0x8080;
-    c.alpha = 0xffff;
-    XRenderFillRectangle(
-      g_dpy, PictOpSrc, picture, &c, 0, 0, 1, 1);
+    if (picture) {
+      XRenderColor  c;
+      c.red = c.green = c.blue = 0x8080;
+      c.alpha = 0xffff;
+      XRenderFillRectangle(
+        g_dpy, PictOpSrc, picture, &c, 0, 0, 1, 1);
+    }
+    /* The Picture keeps its own reference to the drawable. */
+    if (pixmap != None)
+      XFreePixmap(g_dpy, pixmap);
   }
   return picture;
 }

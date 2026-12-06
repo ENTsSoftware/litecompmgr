@@ -4,3 +4,10 @@
 /src/
 /pkg/
 *.pkg.tar.*
+*.d
+/tests/xclient
+/tests/litecompmgr-asan
+/tests/test_core
+/tests/test_core_*
+/tests/cm-*.log
+/tests/xvfb-*.log

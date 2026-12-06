@@ -13,5 +13,5 @@ extern int root_height;
 extern const char *root_background_props[];
 
 
-bool root_init();
-Picture root_create_tile();
+bool root_init(void);
+Picture root_create_tile(void);

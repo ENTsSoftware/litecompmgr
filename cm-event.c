@@ -42,7 +42,7 @@ void discard_ignore(Display *dpy, unsigned long sequence) {
   }
 }
 
-bool event_init()
+bool event_init(void)
 {
   bufferInit(ignore_ringbuf, 2048, unsigned long);
   return true;

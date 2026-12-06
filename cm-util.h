@@ -21,7 +21,7 @@ do { ACCESS_ONCE(x) = (val); } while (0)
    overflows after ~24.8 days and a long-running compositor would stop
    painting (or park its event loop for weeks). */
 static inline long long
-get_time_in_milliseconds() {
+get_time_in_milliseconds(void) {
   struct timespec tv;
   clock_gettime(CLOCK_MONOTONIC, &tv);
   return (long long)(tv.tv_sec - _program_start_time.tv_sec) * 1000

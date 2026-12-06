@@ -69,7 +69,7 @@ fade *fades;
 Display *dpy;
 static void add_damage(Display *dpy, XserverRegion damage);
 Picture black_picture;
-Picture cshadow_picture;
+static Picture shadow_tint_picture;
 Picture root_tile;
 static Pixmap root_pixmap = None;
 static xcb_connection_t *present_conn;
@@ -174,7 +174,7 @@ is_gtk_frame_extent(Display *dpy, Window w);
 static double
 get_opacity_percent(Display *dpy, win *w);
 #endif
-static uint
+static unsigned int
 win_suggest_opacity(win *w, bool *is_userdefined);
 static void
 do_configure_win(Display *dpy, win* w);
@@ -193,6 +193,9 @@ int shadow_radius = 12;
 int shadow_offset_x = -15;
 int shadow_offset_y = -15;
 double shadow_opacity = .75;
+static double shadow_red = 0.0;
+static double shadow_green = 0.0;
+static double shadow_blue = 0.0;
 
 double fade_in_step = 0.08;
 double fade_out_step = 0.08;
@@ -206,13 +209,22 @@ static int n_exclude_classes;
 
 static void
 add_exclude_class(const char *name) {
-  char **n = realloc(exclude_classes,
-      (n_exclude_classes + 1) * sizeof(*n));
-  char *copy;
+  char *copy = strdup(name);
+  char **n;
 
-  if (!n) return;
-  copy = strdup(name);
-  if (!copy) return;
+  if (!copy) {
+    fprintf(stderr, "litecompmgr: out of memory while adding --exclude-class\n");
+    exit(1);
+  }
+
+  n = realloc(exclude_classes,
+      (n_exclude_classes + 1) * sizeof(*n));
+  if (!n) {
+    fprintf(stderr, "litecompmgr: out of memory while adding --exclude-class\n");
+    free(copy);
+    exit(1);
+  }
+
   exclude_classes = n;
   exclude_classes[n_exclude_classes++] = copy;
 }
@@ -355,16 +367,12 @@ set_fade(Display *dpy, win *w, double start,
     f->step = -step;
   } else {
     /* Already at the target: complete immediately instead of spinning with
-       an uninitialized step.  The callback may free the window, so finish
-       here. */
-    {
-      void (*cb)(Display *dpy, win *w) = callback;
-      f->callback = callback;
-      w->opacity = finish * OPAQUE;
-      determine_mode(dpy, w);
-      dequeue_fade(dpy, f);
-      if (cb) cb(dpy, w);
-    }
+       an uninitialized step.  dequeue_fade() invokes the callback exactly
+       once; it may free the window, so nothing may touch w afterwards. */
+    f->callback = callback;
+    w->opacity = finish * OPAQUE;
+    determine_mode(dpy, w);
+    dequeue_fade(dpy, f);
     return;
   }
 
@@ -535,6 +543,7 @@ make_gaussian_map(Display *dpy, double r) {
   double g;
 
   c = malloc(sizeof(conv) + size * size * sizeof(double));
+  if (!c) return NULL;
   c->size = size;
   c->data = (double *) (c + 1);
   t = 0.0;
@@ -639,6 +648,10 @@ presum_gaussian(conv *map) {
 
   shadow_corner = (unsigned char *)(malloc((Gsize + 1) * (Gsize + 1) * 26));
   shadow_top = (unsigned char *)(malloc((Gsize + 1) * 26));
+  if (!shadow_corner || !shadow_top) {
+    fprintf(stderr, "Cannot allocate shadow lookup tables\n");
+    exit(1);
+  }
 
   for (x = 0; x <= Gsize; x++) {
     shadow_top[25 * (Gsize + 1) + x] =
@@ -1096,18 +1109,12 @@ win_extents(Display *dpy, win *w) {
     w->shadow_dy = shadow_offset_y;
 
     if (!w->shadow) {
-      double opacity = shadow_opacity;
-
-      if (w->mode != WINDOW_SOLID) {
-        opacity = opacity * ((double)w->opacity) / ((double)OPAQUE);
-      }
-
-      if (HAS_FRAME_OPACITY(w)) {
-        opacity = opacity * frame_opacity;
-      }
-
+      /* Bake the shadow shape at full opacity.  The shadow opacity (which
+         depends on the window mode/opacity and the frame opacity) is applied
+         at composite time through a 1x1 tint picture, so fades no longer
+         rasterize a new shadow mask on every step. */
       w->shadow = shadow_picture(
-        dpy, opacity, w->shadow_type,
+        dpy, 1.0, w->shadow_type,
         w->a.width + w->a.border_width * 2,
         w->a.height + w->a.border_width * 2,
         &w->shadow_width, &w->shadow_height);
@@ -1382,7 +1389,7 @@ update_rounded_mask(Display *dpy, win *w) {
 
 static Window
 find_client_win(Display *dpy, Window win) {
-  Window root, parent;
+  Window root_ret, parent_ret;
   Window *children;
   unsigned int nchildren;
   unsigned int i;
@@ -1392,8 +1399,8 @@ find_client_win(Display *dpy, Window win) {
     return win;
   }
 
-  if (!XQueryTree(dpy, win, &root,
-      &parent, &children, &nchildren)) {
+  if (!XQueryTree(dpy, win, &root_ret,
+      &parent_ret, &children, &nchildren)) {
     return 0;
   }
 
@@ -1456,21 +1463,39 @@ get_frame_extents(win* w,
 
   result = XGetWindowProperty(
     dpy, client_window, atom_net_frame_extents,
-    0L, 4L, False, AnyPropertyType,
+    0L, 4L, False, XA_CARDINAL,
     &type, &format, &nitems, &after,
     (unsigned char **)&data);
 
   if (result == Success && data != NULL) {
-    if (format == 32 && nitems == 4 && after == 0) {
+    if (format == 32 && type == XA_CARDINAL && nitems == 4 && after == 0) {
+      long l, r, t, b;
+      unsigned int wd, ht;
+
       extents = (long *)data;
-      *left =
-        (unsigned int)extents[0];
-      *right =
-        (unsigned int)extents[1];
-      *top =
-        (unsigned int)extents[2];
-      *bottom =
-        (unsigned int)extents[3];
+      l = extents[0];
+      r = extents[1];
+      t = extents[2];
+      b = extents[3];
+
+      wd = (unsigned int)(w->a.width + 2 * w->a.border_width);
+      ht = (unsigned int)(w->a.height + 2 * w->a.border_width);
+
+      /* The property is client-controlled.  Reject negative or oversized
+         values, and combinations that would make the unsigned subtractions
+         in the frame-opacity paint path underflow. */
+      if (l < 0 || r < 0 || t < 0 || b < 0
+          || (unsigned long)l > wd || (unsigned long)r > wd
+          || (unsigned long)t > ht || (unsigned long)b > ht
+          || (unsigned long)l + (unsigned long)r >= wd
+          || (unsigned long)t + (unsigned long)b >= ht) {
+        l = r = t = b = 0;
+      }
+
+      *left = (unsigned int)l;
+      *right = (unsigned int)r;
+      *top = (unsigned int)t;
+      *bottom = (unsigned int)b;
     }
     XFree(data);
   }
@@ -1649,6 +1674,40 @@ update_alpha_pict(Display *dpy, win *w) {
   }
   w->alpha_pict = alpha_picture_acquire(dpy, alpha);
   w->alpha_pict_value = w->alpha_pict ? alpha : 0xffffffff;
+}
+
+/* Current shadow opacity as a 16-bit alpha.  The shadow mask is baked at
+   full opacity; this value is applied at composite time through
+   shadow_tint_picture, so changing the window opacity does not require a
+   new mask. */
+static unsigned short
+shadow_alpha_value(win *w) {
+  double a = shadow_opacity;
+
+  if (w->mode != WINDOW_SOLID)
+    a *= (double)w->opacity / (double)OPAQUE;
+  if (HAS_FRAME_OPACITY(w))
+    a *= frame_opacity;
+
+  a = normalize_d(a);
+  return (unsigned short)(a * 65535.0 + 0.5);
+}
+
+/* Refill the shared 1x1 shadow tint only when the alpha actually changes;
+   the picture state is persistent, so consecutive composites can reuse it. */
+static void
+update_shadow_tint(Display *dpy, unsigned short alpha) {
+  static unsigned short current = 0xffff;
+  XRenderColor c;
+
+  if (!shadow_tint_picture || alpha == current) return;
+
+  c.red = (unsigned short)(normalize_d(shadow_red) * 0xffff + 0.5);
+  c.green = (unsigned short)(normalize_d(shadow_green) * 0xffff + 0.5);
+  c.blue = (unsigned short)(normalize_d(shadow_blue) * 0xffff + 0.5);
+  c.alpha = alpha;
+  XRenderFillRectangle(dpy, PictOpSrc, shadow_tint_picture, &c, 0, 0, 1, 1);
+  current = alpha;
 }
 
 static void
@@ -1986,7 +2045,7 @@ paint_all(Display *dpy, XserverRegion region) {
        region copied: opaque solid windows without shadow or translucent
        frame were fully painted above. */
     Bool needs_trans = (w->mode != WINDOW_SOLID || HAS_FRAME_OPACITY(w)
-      || (w->shadow && cshadow_picture
+      || (w->shadow && shadow_tint_picture
           && shadow_should_render(w->shadow_type)));
     if (!needs_trans)
       continue;
@@ -2035,48 +2094,39 @@ paint_all(Display *dpy, XserverRegion region) {
     XFixesSetPictureClipRegion(dpy,
       root_buffer, 0, 0, w->border_clip);
 
-    if (w->shadow && cshadow_picture
+    if (w->shadow && shadow_tint_picture
         && shadow_should_render(w->shadow_type)) {
-      /* The shadow extends past the window; clip it to the area outside
-         the window so it cannot darken the window itself. */
-      if (w->border_size) {
-        XFixesSubtractRegion(dpy, g_xregion_tmp, w->extents, w->border_size);
-        /* Do not let a lower window's shadow paint over a higher opaque
-           window.  border_clip already has the higher solid windows
-           subtracted in paint order. */
-        if (w->border_clip)
-          XFixesIntersectRegion(dpy, g_xregion_tmp, g_xregion_tmp,
-                                w->border_clip);
-        XFixesSetPictureClipRegion(dpy, root_buffer, 0, 0, g_xregion_tmp);
-      } else {
-        XFixesSetPictureClipRegion(dpy, root_buffer, 0, 0, w->extents);
+      unsigned short shadow_alpha = shadow_alpha_value(w);
+      if (shadow_alpha > 0) {
+        /* The shadow extends past the window; clip it to the area outside
+           the window so it cannot darken the window itself. */
+        if (w->border_size) {
+          XFixesSubtractRegion(dpy, g_xregion_tmp, w->extents, w->border_size);
+          /* Do not let a lower window's shadow paint over a higher opaque
+             window.  border_clip already has the higher solid windows
+             subtracted in paint order. */
+          if (w->border_clip)
+            XFixesIntersectRegion(dpy, g_xregion_tmp, g_xregion_tmp,
+                                  w->border_clip);
+          XFixesSetPictureClipRegion(dpy, root_buffer, 0, 0, g_xregion_tmp);
+        } else {
+          XFixesSetPictureClipRegion(dpy, root_buffer, 0, 0, w->extents);
+        }
+        update_shadow_tint(dpy, shadow_alpha);
+        XRenderComposite(
+          dpy, PictOpOver, shadow_tint_picture, w->shadow,
+          root_buffer, 0, 0, 0, 0,
+          w->a.x + w->shadow_dx, w->a.y + w->shadow_dy,
+          w->shadow_width, w->shadow_height);
       }
-      XRenderComposite(
-        dpy, PictOpOver, cshadow_picture, w->shadow,
-        root_buffer, 0, 0, 0, 0,
-        w->a.x + w->shadow_dx, w->a.y + w->shadow_dy,
-        w->shadow_width, w->shadow_height);
     }
 
     /* The frame opacity is global: one alpha picture is shared by every
        window instead of allocating an identical mask per window. */
-    if (HAS_FRAME_OPACITY(w)) {
-      if (!frame_alpha_picture) {
-        frame_alpha_picture = solid_picture(
-          dpy, False, frame_opacity, 0, 0, 0);
-      }
-      /* Do not composite the frame with a None mask: that would silently
-         turn the requested translucent frame into a fully opaque one. */
-      if (!frame_alpha_picture) continue;
-    }
-
-    if (w->mode != WINDOW_SOLID || HAS_FRAME_OPACITY(w)) {
+    {
       int x, y, wid, hei;
-      // 2024-11-26: Without the next two lines, the Microsoft-Teams screen-share
-      // window has a broken frame instead of a shadow, with a "startup-frozen"
-      // picture. Inspired by xcompmgr's commit 5a7d139f (2012-08-11).
-      XFixesIntersectRegion(dpy, w->border_clip, w->border_clip, w->border_size);
-      XFixesSetPictureClipRegion(dpy, root_buffer, 0, 0, w->border_clip);
+      Bool frame_op = HAS_FRAME_OPACITY(w);
+      unsigned int fl = 0, fr = 0, ft = 0, fb = 0;
 
 #if HAS_NAME_WINDOW_PIXMAP
       x = w->a.x;
@@ -2090,49 +2140,91 @@ paint_all(Display *dpy, XserverRegion region) {
       hei = w->a.height;
 #endif
 
-      set_ignore(dpy, NextRequest(dpy));
+      if (frame_op) {
+        fl = w->left_width;
+        fr = w->right_width;
+        ft = w->top_width;
+        fb = w->bottom_width;
 
-      if (!HAS_FRAME_OPACITY(w)) {
-        if (w->rounded_mask_picture && w->opacity == OPAQUE) {
-          XRenderComposite(
-            dpy, PictOpOver, picture, w->rounded_mask_picture,
-            root_buffer, 0, 0, 0, 0, x, y, wid, hei);
-        } else {
-          XRenderComposite(
-            dpy, PictOpOver, picture, w->alpha_pict,
-            root_buffer, 0, 0, 0, 0, x, y, wid, hei);
+        /* Cached extents are client-controlled and can become stale after
+           a resize.  Never let wid - fl - fr underflow; fall back to
+           compositing the whole window instead. */
+        if (wid <= 0 || hei <= 0 || ft == 0
+            || fl + fr >= (unsigned int)wid
+            || ft + fb >= (unsigned int)hei)
+          frame_op = False;
+      }
+
+      if (frame_op) {
+        if (!frame_alpha_picture) {
+          frame_alpha_picture = solid_picture(
+            dpy, False, frame_opacity, 0, 0, 0);
         }
-      } else {
-        /* TODO - clean me */
-        unsigned int t = w->top_width;
-        unsigned int l = w->left_width;
-        unsigned int b = w->bottom_width;
-        unsigned int r = w->right_width;
+        /* Do not composite the frame with a None mask: that would silently
+           turn the requested translucent frame into a fully opaque one. */
+        if (!frame_alpha_picture)
+          frame_op = False;
+      }
 
-        /* top */
-        XRenderComposite(
-          dpy, PictOpOver, picture, frame_alpha_picture, root_buffer,
-          0, 0, 0, 0, x, y, wid, t);
+      if (w->mode != WINDOW_SOLID || HAS_FRAME_OPACITY(w)) {
+        // 2024-11-26: Without the next two lines, the Microsoft-Teams screen-share
+        // window has a broken frame instead of a shadow, with a "startup-frozen"
+        // picture. Inspired by xcompmgr's commit 5a7d139f (2012-08-11).
+        XFixesIntersectRegion(dpy, w->border_clip, w->border_clip, w->border_size);
+        XFixesSetPictureClipRegion(dpy, root_buffer, 0, 0, w->border_clip);
 
-        /* left */
-        XRenderComposite(
-          dpy, PictOpOver, picture, frame_alpha_picture, root_buffer,
-          0, t, 0, t, x, y + t, l, hei - t);
+        set_ignore(dpy, NextRequest(dpy));
 
-        /* bottom */
-        XRenderComposite(
-          dpy, PictOpOver, picture, frame_alpha_picture, root_buffer,
-          l, hei - b, l, hei - b, x + l, y + hei - b, wid - l - r, b);
+        if (!frame_op) {
+          if (w->rounded_mask_picture && w->opacity == OPAQUE) {
+            XRenderComposite(
+              dpy, PictOpOver, picture, w->rounded_mask_picture,
+              root_buffer, 0, 0, 0, 0, x, y, wid, hei);
+          } else {
+            XRenderComposite(
+              dpy, PictOpOver, picture, w->alpha_pict,
+              root_buffer, 0, 0, 0, 0, x, y, wid, hei);
+          }
+        } else {
+          unsigned int top_h = ft;
+          unsigned int left_w = fl;
+          unsigned int bottom_h = fb;
+          unsigned int right_w = fr;
 
-        /* right */
-        XRenderComposite(
-          dpy, PictOpOver, picture, frame_alpha_picture, root_buffer,
-          wid - r, t, wid - r, t, x + wid - r, y + t, r, hei - t);
+          /* top */
+          XRenderComposite(
+            dpy, PictOpOver, picture, frame_alpha_picture, root_buffer,
+            0, 0, 0, 0, x, y, wid, top_h);
 
-        /* body */
-        XRenderComposite(
-          dpy, PictOpOver, picture, w->alpha_pict, root_buffer,
-          l, t, l, t, x + l, y + t, wid - l - r, hei - t - b);
+          /* left */
+          if (left_w > 0 && (unsigned int)hei > top_h)
+            XRenderComposite(
+              dpy, PictOpOver, picture, frame_alpha_picture, root_buffer,
+              0, top_h, 0, top_h, x, y + top_h, left_w, hei - top_h);
+
+          /* bottom */
+          if (bottom_h > 0 && (unsigned int)wid > left_w + right_w)
+            XRenderComposite(
+              dpy, PictOpOver, picture, frame_alpha_picture, root_buffer,
+              left_w, hei - bottom_h, left_w, hei - bottom_h,
+              x + left_w, y + hei - bottom_h,
+              wid - left_w - right_w, bottom_h);
+
+          /* right */
+          if (right_w > 0 && (unsigned int)hei > top_h)
+            XRenderComposite(
+              dpy, PictOpOver, picture, frame_alpha_picture, root_buffer,
+              wid - right_w, top_h, wid - right_w, top_h,
+              x + wid - right_w, y + top_h, right_w, hei - top_h);
+
+          /* body */
+          if ((unsigned int)wid > left_w + right_w
+              && (unsigned int)hei > top_h + bottom_h)
+            XRenderComposite(
+              dpy, PictOpOver, picture, w->alpha_pict, root_buffer,
+              left_w, top_h, left_w, top_h, x + left_w, y + top_h,
+              wid - left_w - right_w, hei - top_h - bottom_h);
+        }
       }
     }
 
@@ -2288,6 +2380,9 @@ flush_pending_damage(Display *dpy, XserverRegion region) {
 }
 
 
+#define WINTYPE_READ_BATCH 32UL
+#define WINTYPE_MAX_ATOMS 256UL
+
 static wintype
 get_wintype_prop(Display * dpy, Window w) {
   Atom actual;
@@ -2298,33 +2393,46 @@ get_wintype_prop(Display * dpy, Window w) {
   off = 0;
 
   do {
-    set_ignore(dpy, NextRequest(dpy));
+    int result;
+    unsigned long i;
+    unsigned long want = WINTYPE_READ_BATCH;
 
-    int result = XGetWindowProperty(
-      dpy, w, atom_win_type, off, 1L, False, XA_ATOM,
+    if (WINTYPE_MAX_ATOMS - off < want)
+      want = WINTYPE_MAX_ATOMS - off;
+    if (want == 0) break;
+
+    /* Read a batch instead of one atom per synchronous round-trip: a client
+       can put an arbitrarily long atom list into _NET_WM_WINDOW_TYPE. */
+    set_ignore(dpy, NextRequest(dpy));
+    result = XGetWindowProperty(
+      dpy, w, atom_win_type, off, (long)want, False, XA_ATOM,
       &actual, &format, &n, &left, &data);
 
     if (unlikely(result != Success)) break;
 
     if (data != NULL) {
-      if (likely(format == 32 && n >= 1)) {
-        int i;
-        for (i = 1; i < NUM_WINTYPES; ++i) {
-          Atom a;
-          memcpy(&a, data, sizeof(Atom));
-          if (a == win_type[i]) {
-            /* known type */
-            XFree((void *) data);
-            return i;
+      if (likely(format == 32 && actual == XA_ATOM)) {
+        Atom *atoms = (Atom *)data;
+        for (i = 0; i < n; i++) {
+          int t;
+          for (t = 1; t < NUM_WINTYPES; ++t) {
+            if (atoms[i] == win_type[t]) {
+              /* known type */
+              XFree((void *) data);
+              return t;
+            }
           }
         }
       }
       XFree((void *) data);
       data = NULL;
     }
-    ++off;
-  } while (left > 0);
 
+    if (n == 0) break; /* no progress */
+    off += n;
+  } while (left > 0 && off < WINTYPE_MAX_ATOMS);
+
+  if (data) XFree((void *)data);
   return WINTYPE_UNKNOWN;
 }
 
@@ -2710,11 +2818,13 @@ static bool is_gtk_frame_extent(Display *dpy, Window w){
   unsigned char *data = NULL;
   int result;
 
-  result = XGetWindowProperty(dpy, w, atom_gtk_frame_extents, 0, LONG_MAX,
+  /* Only four values are meaningful; read one extra so an oversized
+     property is rejected instead of allocated in full. */
+  result = XGetWindowProperty(dpy, w, atom_gtk_frame_extents, 0, 5L,
     false, XA_CARDINAL, &type, &format, &nitems, &after, (unsigned char **)&data);
   if (result == Success && data!=NULL) {
     XFree((void *)data);
-    return nitems == 4 ;
+    return nitems == 4 && after == 0;
   }
   return false;
 }
@@ -2804,10 +2914,21 @@ static void
 set_opacity(Display *dpy, win *w, unsigned long opacity) {
   if (fade_trans && !w->excluded) {
     double old_opacity = (double)w->opacity / OPAQUE;
+    double target = (double)opacity / OPAQUE;
+    fade *f = find_fade(w);
+
+    /* Do not steal the completion callback of a pending unmap/destroy fade.
+       Mapped windows (the only ones that deliver property events) have
+       either no fade or a plain fade-in with callback == NULL. */
+    if (f && f->callback)
+      return;
+
+    /* Override the existing fade's target instead of returning early in
+       set_fade(): otherwise the new opacity is overwritten by the next
+       run_fades() step and the request is lost. */
     w->opacity = opacity;
-    set_fade(dpy, w, old_opacity,
-      (double)w->opacity / OPAQUE,
-      fade_out_step, 0, True, False);
+    set_fade(dpy, w, old_opacity, target,
+      fade_out_step, 0, False, True);
   } else {
     int old_mode = w->mode;
     w->opacity = opacity;
@@ -2824,10 +2945,10 @@ set_opacity(Display *dpy, win *w, unsigned long opacity) {
 }
 
 
-static uint
+static unsigned int
 win_suggest_opacity(win* w, bool* is_userdefined){
-  uint default_op = (uint)(win_type_opacity[w->window_type]*OPAQUE);
-  uint actual_opacity = get_opacity_prop(g_dpy, w, default_op);
+  unsigned int default_op = (unsigned int)(win_type_opacity[w->window_type]*OPAQUE);
+  unsigned int actual_opacity = get_opacity_prop(g_dpy, w, default_op);
   *is_userdefined = actual_opacity != default_op;
   return actual_opacity;
 }
@@ -2835,9 +2956,16 @@ win_suggest_opacity(win* w, bool* is_userdefined){
 
 static void
 add_win(Display *dpy, Window id, Window prev) {
-  win *new = calloc(1, sizeof(win));
+  win *new;
   win **p;
 
+  /* Keep the invariant that a non-destroyed XID has at most one managed
+     node.  Duplicates would stay in the list (win_hash_insert only unlinks
+     the stale hash entry) and be painted twice while never being freed. */
+  if (unlikely(find_win(id) != NULL))
+    return;
+
+  new = calloc(1, sizeof(win));
   if (unlikely(!new)) return;
 
   if (g_startup_building && g_startup_tail
@@ -2980,20 +3108,24 @@ sync_stack_order(Display *dpy) {
    direction and only fits the CirculateNotify paths. */
 static void
 restack_win_below(Display *dpy, win *w, Window above) {
-  Window old_above = w->next ? w->next->id : None;
+  win **prev = &list;
+  Window old_above = None;
 
-  if (old_above == above && (above != None || list == w))
+  (void)dpy;
+
+  /* list is top-to-bottom: the entry that precedes w is the window directly
+     above it.  Walk once, remembering both the predecessor and its id. */
+  while (*prev && *prev != w) {
+    old_above = (*prev)->id;
+    prev = &(*prev)->next;
+  }
+  if (!*prev) return; /* w is not managed */
+
+  if (old_above == above)
     return;
 
-  {
-    win **prev;
-
-    for (prev = &list; *prev; prev = &(*prev)->next) {
-      if (*prev == w) break;
-    }
-    if (!*prev) return;
-    *prev = w->next;
-  }
+  /* unhook */
+  *prev = w->next;
 
   if (above == None) {
     w->next = list;
@@ -3002,14 +3134,14 @@ restack_win_below(Display *dpy, win *w, Window above) {
   }
 
   {
-    win **prev;
-    for (prev = &list; *prev; prev = &(*prev)->next) {
-      if ((*prev)->id == above && !(*prev)->destroyed)
+    win **p;
+    for (p = &list; *p; p = &(*p)->next) {
+      if ((*p)->id == above && !(*p)->destroyed)
         break;
     }
-    if (*prev) {
-      w->next = (*prev)->next;
-      (*prev)->next = w;
+    if (*p) {
+      w->next = (*p)->next;
+      (*p)->next = w;
     } else {
       /* The sibling may not be managed (e.g. an override-redirect or
          unmapped window).  Falling back to the top is safer than dropping
@@ -3132,7 +3264,8 @@ handle_ConfigureNotify(Display *dpy, XConfigureEvent *ce) {
   if (unlikely(!w)) {
     if (ce->window == root) {
       if (root_buffer) {
-        XSync(dpy, False);
+        /* Requests are processed in order, so the pending paint/Present
+           requests complete before this free; no blocking XSync needed. */
         XRenderFreePicture(dpy, root_buffer);
         root_buffer = None;
       }
@@ -3142,6 +3275,17 @@ handle_ConfigureNotify(Display *dpy, XConfigureEvent *ce) {
       }
       root_width = ce->width;
       root_height = ce->height;
+      /* Repaint the whole new screen instead of waiting for a root Expose,
+         which may be absent (or may not cover the enlarged area). */
+      {
+        XRectangle r = { .x = 0, .y = 0,
+                         .width = root_width, .height = root_height };
+        damage_rects_invalidate();
+        XFixesSetRegion(dpy, g_xregion_tmp, &r, 1);
+        add_damage(dpy, g_xregion_tmp);
+      }
+      clip_changed = True;
+      set_paint_ignore_region_dirty();
     }
     return;
   }
@@ -3516,56 +3660,75 @@ parse_shadow_radius(const char *arg) {
   return (int)r;
 }
 
+/* Parse a plain integer option, clamping to [min, max].  Malformed values
+   (including overflow) fall back to the supplied default. */
+static int
+parse_int_arg(const char *arg, int fallback, int min, int max) {
+  char *end;
+  long v;
+
+  errno = 0;
+  v = strtol(arg, &end, 10);
+  if (end == arg || *end != '\0' || errno == ERANGE) return fallback;
+  if (v < min) return min;
+  if (v > max) return max;
+  return (int)v;
+}
+
 void
 usage(char *program, int exitcode) {
   fprintf(stderr, "%s v%s\n", program, LITECOMPMGR_VERSION);
   fprintf(stderr, "usage: %s [options]\n", program);
 
   fprintf(stderr,
-      R"SOMERANDOMTEXT(Options
-    -d display
-    Which display should be managed
-    -r radius
-    The blur radius for shadows. (default 12)
-    -o opacity
-    The translucency for shadows. (default .75)
-    -l left-offset
-    The left offset for shadows. (default -15)
-    -t top-offset
-    The top offset for shadows. (default -15)
-    -I fade-in-step
-    Opacity change between steps while fading in. (default 0.08)
-    -O fade-out-step
-    Opacity change between steps while fading out. (default 0.08)
-    -D fade-delta-time
-    The time between steps in a fade in milliseconds. (default 32)
-    -m opacity
-    The opacity for menus. (default 1.0)
-    -c
-    Enabled client-side shadows on windows.
-    -C
-    Avoid drawing shadows on dock/panel windows.
-    -f
-    Fade windows in/out when opening/closing.
-    -F
-    Fade windows during opacity changes.
-    -i opacity
-    Opacity of inactive windows. (0.1 - 1.0)
-    -e opacity
-    Opacity of window titlebars and borders. (0.1 - 1.0)
-    -R radius
-    The radius for rounded window corners. (default 8, 0 disables)
-    -S
-    Enable synchronous operation (for debugging).
-    --shadow-red value
-    Red color value of shadow (0.0 - 1.0, defaults to 0).
-    --shadow-green value
-    Green color value of shadow (0.0 - 1.0, defaults to 0).
-    --shadow-blue value
-    Blue color value of shadow (0.0 - 1.0, defaults to 0).
-    --exclude-class=class
-    Disable all effects for windows whose WM_CLASS matches.
-    May be given multiple times.)SOMERANDOMTEXT"
+      "Options\n"
+      "    -d display\n"
+      "    Which display should be managed\n"
+      "    -r radius\n"
+      "    The blur radius for shadows. (default 12)\n"
+      "    -o opacity\n"
+      "    The translucency for shadows. (default .75)\n"
+      "    -l left-offset\n"
+      "    The left offset for shadows. (default -15)\n"
+      "    -t top-offset\n"
+      "    The top offset for shadows. (default -15)\n"
+      "    -I fade-in-step\n"
+      "    Opacity change between steps while fading in. (default 0.08)\n"
+      "    -O fade-out-step\n"
+      "    Opacity change between steps while fading out. (default 0.08)\n"
+      "    -D fade-delta-time\n"
+      "    The time between steps in a fade in milliseconds. (default 32)\n"
+      "    -m opacity\n"
+      "    The opacity for menus. (default 1.0)\n"
+      "    -c\n"
+      "    Enabled client-side shadows on windows.\n"
+      "    -C\n"
+      "    Avoid drawing shadows on dock/panel windows.\n"
+      "    -f\n"
+      "    Fade windows in/out when opening/closing.\n"
+      "    -F\n"
+      "    Fade windows during opacity changes.\n"
+      "    -i opacity\n"
+      "    Opacity of inactive windows. (0.1 - 1.0)\n"
+      "    -e opacity\n"
+      "    Opacity of window titlebars and borders. (0.1 - 1.0)\n"
+      "    -R radius\n"
+      "    The radius for rounded window corners. (default 8, 0 disables)\n"
+      "    --corner-radius radius\n"
+      "    Same as -R.\n"
+      "    -S\n"
+      "    Enable synchronous operation (for debugging).\n"
+      "    --shadow-red value\n"
+      "    Red color value of shadow (0.0 - 1.0, defaults to 0).\n"
+      "    --shadow-green value\n"
+      "    Green color value of shadow (0.0 - 1.0, defaults to 0).\n"
+      "    --shadow-blue value\n"
+      "    Blue color value of shadow (0.0 - 1.0, defaults to 0).\n"
+      "    --exclude-class=class\n"
+      "    Disable all effects for windows whose WM_CLASS matches.\n"
+      "    May be given multiple times.\n"
+      "    -h, --help\n"
+      "    Show this help.\n"
   );
   fprintf(stderr, "\n");
 
@@ -3680,7 +3843,7 @@ check_paint(Display *dpy){
 
 int
 main(int argc, char **argv) {
-  const static struct option longopt[] = {
+  static const struct option longopt[] = {
     { "shadow-red", required_argument, NULL, 0 },
     { "shadow-green", required_argument, NULL, 0 },
     { "shadow-blue", required_argument, NULL, 0 },
@@ -3701,9 +3864,6 @@ main(int argc, char **argv) {
   struct pollfd ufd;
   int p;
   int composite_major = 0, composite_minor = 0;
-  double shadow_red = 0.0;
-  double shadow_green = 0.0;
-  double shadow_blue = 0.0;
   char *display = 0;
   int o;
   int longopt_idx;
@@ -3726,9 +3886,9 @@ main(int argc, char **argv) {
        // Long options
       case 0:
         switch (longopt_idx) {
-          case 0: shadow_red = normalize_d(atof(optarg)); break;
-          case 1: shadow_green = normalize_d(atof(optarg)); break;
-          case 2: shadow_blue = normalize_d(atof(optarg)); break;
+          case 0: shadow_red = parse_unit_double(optarg, 0.0); break;
+          case 1: shadow_green = parse_unit_double(optarg, 0.0); break;
+          case 2: shadow_blue = parse_unit_double(optarg, 0.0); break;
           case 3: usage(argv[0], 0); break;
           case 5: add_exclude_class(optarg); break;
           default:
@@ -3741,10 +3901,7 @@ main(int argc, char **argv) {
         display = optarg;
         break;
       case 'D':
-        fade_delta = atoi(optarg);
-        if (fade_delta < 1) {
-          fade_delta = 32;
-        }
+        fade_delta = parse_int_arg(optarg, fade_delta, 1, 60000);
         break;
       case 'I':
         fade_in_step = parse_unit_double(optarg, 0.08);
@@ -3769,6 +3926,8 @@ main(int argc, char **argv) {
         no_dock_shadow = True;
         break;
       case 'm':
+        win_type_opacity[WINTYPE_MENU] =
+          parse_unit_double(optarg, 1.0);
         win_type_opacity[WINTYPE_DROPDOWN_MENU] =
           parse_unit_double(optarg, 1.0);
         win_type_opacity[WINTYPE_POPUP_MENU] =
@@ -3792,10 +3951,12 @@ main(int argc, char **argv) {
         shadow_opacity = parse_unit_double(optarg, .75);
         break;
       case 'l':
-        shadow_offset_x = atoi(optarg);
+        shadow_offset_x = parse_int_arg(optarg, shadow_offset_x,
+                                        -32768, 32767);
         break;
       case 't':
-        shadow_offset_y = atoi(optarg);
+        shadow_offset_y = parse_int_arg(optarg, shadow_offset_y,
+                                        -32768, 32767);
         break;
       case 'i':
         inactive_opacity = parse_unit_double(optarg, 0.0);
@@ -3804,11 +3965,8 @@ main(int argc, char **argv) {
         frame_opacity = parse_unit_double(optarg, 0.0);
         break;
       case 'R':
-        corner_radius = atoi(optarg);
-        if (corner_radius < 0) corner_radius = 0;
-        if (corner_radius > MAX_CORNER_RADIUS) {
-          corner_radius = MAX_CORNER_RADIUS;
-        }
+        corner_radius = parse_int_arg(optarg, corner_radius,
+                                      0, MAX_CORNER_RADIUS);
         break;
       case 'n':
       case 'a':
@@ -3949,6 +4107,10 @@ main(int argc, char **argv) {
     "_NET_WM_WINDOW_TYPE_DND", False);
 
   gaussian_map = make_gaussian_map(dpy, shadow_radius);
+  if (!gaussian_map) {
+    fprintf(stderr, "Cannot create gaussian map\n");
+    exit(1);
+  }
   presum_gaussian(gaussian_map);
 
   if(!root_init()){
@@ -3962,13 +4124,11 @@ main(int argc, char **argv) {
   }
 
   // Allow for user-defined shadow color:
-  if (!shadow_red && !shadow_green && !shadow_blue)
-    cshadow_picture = black_picture;
-  else
-    cshadow_picture = solid_picture(dpy, True, 1,
-        shadow_red, shadow_green, shadow_blue);
-  if (!cshadow_picture)
-    cshadow_picture = black_picture;
+  shadow_tint_picture = solid_picture(dpy, True, 1,
+      shadow_red, shadow_green, shadow_blue);
+  if (!shadow_tint_picture) {
+    fprintf(stderr, "Cannot create shadow tint picture; shadows disabled\n");
+  }
 
   init_corner_templates(dpy);
 
@@ -4004,7 +4164,7 @@ main(int argc, char **argv) {
   }
 
   g_startup_building = True;
-  for (i = 0; i < nchildren; i++) {
+  for (i = 0; i < (int)nchildren; i++) {
     add_win(dpy, children[i], i ? children[i-1] : None);
   }
   g_startup_building = False;
@@ -4171,15 +4331,28 @@ main(int argc, char **argv) {
         case Expose:
           if (ev.xexpose.window == root) {
             int more = ev.xexpose.count + 1;
+            if (size_expose + more > 65536) {
+              /* A pathological Expose burst: drop it instead of growing
+                 without bound. */
+              n_expose = 0;
+              break;
+            }
             if (n_expose == size_expose) {
-              if (expose_rects) {
-                expose_rects = realloc(expose_rects,
-                  (size_expose + more) * sizeof(XRectangle));
-                size_expose += more;
-              } else {
-                expose_rects = malloc(more * sizeof(XRectangle));
-                size_expose = more;
+              XRectangle *tmp;
+              int new_size = size_expose + more;
+              tmp = realloc(expose_rects,
+                (size_t)new_size * sizeof(*tmp));
+              if (!tmp) {
+                fprintf(stderr,
+                  "litecompmgr: out of memory collecting Expose rects\n");
+                free(expose_rects);
+                expose_rects = NULL;
+                size_expose = 0;
+                n_expose = 0;
+                break;
               }
+              expose_rects = tmp;
+              size_expose = new_size;
             }
             expose_rects[n_expose].x = ev.xexpose.x;
             expose_rects[n_expose].y = ev.xexpose.y;
@@ -4189,6 +4362,9 @@ main(int argc, char **argv) {
             if (ev.xexpose.count == 0) {
               expose_root(dpy, root, expose_rects, n_expose);
               n_expose = 0;
+              free(expose_rects);
+              expose_rects = NULL;
+              size_expose = 0;
             }
           }
           break;
@@ -4212,7 +4388,7 @@ main(int argc, char **argv) {
             /* reset mode and redraw window */
             win *w = find_win(ev.xproperty.window);
             if (w) {
-              uint opacity = win_suggest_opacity(w, &w->userdefined_opacity);
+              unsigned int opacity = win_suggest_opacity(w, &w->userdefined_opacity);
               set_opacity(dpy, w, opacity);
             }
           } else if (ev.xproperty.atom == atom_net_wm_state) {

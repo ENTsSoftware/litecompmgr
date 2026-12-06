@@ -123,31 +123,35 @@
   } while(0)
 
 
-/* Increase the buffer size of dynamic arrays. */
+/* Increase the buffer size of dynamic arrays.  If the allocation fails the
+ * buffer is left untouched; callers keep working (the ring buffer overwrites
+ * its oldest entry) instead of dereferencing NULL. */
 #define bufferIncrease(BUF, BUFSIZE)                                             \
   do {                                                                           \
   const size_t sizeof_t = sizeof( typeof(*(BUF)->elems));                        \
   typeof((BUF)->elems) ELEMS = (typeof((BUF)->elems))calloc(BUFSIZE+1,sizeof_t); \
-  int NEW_END;                                                                   \
-  if(isBufferEmpty(BUF)){                                                        \
-    NEW_END = 0;                                                                 \
-  } else {                                                                       \
-    if((BUF)->start < (BUF)->end ){                                              \
-      NEW_END = (BUF)->end - (BUF)->start;                                       \
-      memcpy(ELEMS, &(BUF)->elems[(BUF)->start], NEW_END*sizeof_t);              \
+  if (ELEMS) {                                                                   \
+    int NEW_END;                                                                 \
+    if(isBufferEmpty(BUF)){                                                      \
+      NEW_END = 0;                                                               \
     } else {                                                                     \
-      int COUNT1 = ((BUF)->size + 1 - (BUF)->start);                             \
-      int COUNT2 = (BUF)->end;                                                   \
-      NEW_END = COUNT1 + COUNT2;                                                 \
-      memcpy(ELEMS, &(BUF)->elems[(BUF)->start], COUNT1*sizeof_t);               \
-      memcpy(&ELEMS[COUNT1], (BUF)->elems, COUNT2*sizeof_t);                     \
+      if((BUF)->start < (BUF)->end ){                                            \
+        NEW_END = (BUF)->end - (BUF)->start;                                     \
+        memcpy(ELEMS, &(BUF)->elems[(BUF)->start], NEW_END*sizeof_t);            \
+      } else {                                                                   \
+        int COUNT1 = ((BUF)->size + 1 - (BUF)->start);                           \
+        int COUNT2 = (BUF)->end;                                                 \
+        NEW_END = COUNT1 + COUNT2;                                               \
+        memcpy(ELEMS, &(BUF)->elems[(BUF)->start], COUNT1*sizeof_t);             \
+        memcpy(&ELEMS[COUNT1], (BUF)->elems, COUNT2*sizeof_t);                   \
+      }                                                                          \
     }                                                                            \
+    free((BUF)->elems);                                                          \
+    (BUF)->start = 0;                                                            \
+    (BUF)->end = NEW_END;                                                        \
+    (BUF)->elems = (ELEMS);                                                      \
+    (BUF)->size = (BUFSIZE);                                                     \
   }                                                                              \
-  free((BUF)->elems);                                                            \
-  (BUF)->start = 0;                                                              \
-  (BUF)->end = NEW_END;                                                          \
-  (BUF)->elems = (ELEMS);                                                        \
-  (BUF)->size = (BUFSIZE);                                                       \
 } while(0)
 
 

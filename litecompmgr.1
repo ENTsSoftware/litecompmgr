@@ -8,7 +8,7 @@ litecompmgr \- a lightweight compositor for X11
 .br
 .B [\-I fade-in-step] [\-O fade-out-step] [\-D fade-delta] [\-m opacity]
 .br
-.B [\-i opacity] [\-e opacity] [\-R radius] [\-cCfFS]
+.B [\-i opacity] [\-e opacity] [\-R radius] [\-cCfFSh]
 .br
 .B [\-\-exclude\-class=class] [\-\-shadow\-red value] [\-\-shadow\-green value] [\-\-shadow\-blue value]
 .fi
@@ -54,15 +54,14 @@ Specifies the opacity for menus. (default 1.0)
 Enable client-side shadows on windows.
 .TP
 .BI \-f
-When \-c is specified, enables a smooth fade effect for transient windows like
-menus, and for all windows on hide and restore events.
+Enables a smooth fade effect for windows when they are mapped and unmapped.
 .TP
 .BI \-C
 When \-c is specified, attempts to avoid painting shadows on panels and docks.
 .TP
 .BI \-F
-When \-f is specified, also enables the fade effect when windows change their
-opacity, as with transset(1).
+Also enables the fade effect when windows change their opacity, as with
+transset(1).
 .TP
 .BI \-i\ opacity
 Specifies inactive window transparency. (0.1 - 1.0)
@@ -73,6 +72,9 @@ Specifies window frame transparency. (0.1 - 1.0)
 .BI \-R\ radius
 Specifies the corner radius for anti-aliased rounded corners. (default 8, 0 disables)
 .TP
+.BI \-\-corner\-radius= radius
+Same as \-R.
+.TP
 .BI \-\-exclude\-class= class
 Disable all effects (fades, rounded corners, shadows) for windows whose
 WM_CLASS (res_name or res_class) matches
@@ -82,6 +84,9 @@ still composited normally.
 .TP
 .BI \-S
 Enables synchronous operation.  Useful for debugging.
+.TP
+.BI \-h, \-\-help
+Prints a short usage summary and exits.
 .TP
 .BI \-\-shadow\-red\ value
 Red component of the shadow color (0.0 - 1.0, default 0).

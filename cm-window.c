@@ -21,6 +21,12 @@ typedef struct _AtomArr {
 _Static_assert (sizeof(Atom) == sizeof(long),
                 "_query_atom_values depends on long-sized atom. See XGetWindowProperty");
 
+/* Upper bound for atom-list properties.  A local client can make
+   _NET_WM_STATE arbitrarily large; reading (and allocating) the whole list
+   on every PropertyNotify is not acceptable.  The states this compositor
+   cares about are always among the first few entries. */
+#define MAX_QUERY_ATOMS 256
+
 static AtomArr _query_atom_values(Window window, Atom property) {
   Atom actual_type;
   int actual_format;
@@ -29,10 +35,11 @@ static AtomArr _query_atom_values(Window window, Atom property) {
   AtomArr ret;
 
   set_ignore(g_dpy, NextRequest(g_dpy));
-  int result = XGetWindowProperty(g_dpy, window, property, 0, (~0L), False,
-                                  XA_ATOM, &actual_type, &actual_format,
+  int result = XGetWindowProperty(g_dpy, window, property, 0, MAX_QUERY_ATOMS,
+                                  False, XA_ATOM, &actual_type, &actual_format,
                                   &n_items, &bytes_after, (unsigned char**)&atoms);
   if(result != Success || atoms == NULL){
+    if (atoms) XFree(atoms);
     memset(&ret, 0, sizeof(AtomArr));
     return ret;
   }
