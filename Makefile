@@ -1,4 +1,4 @@
-PACKAGES = x11 xcomposite xfixes xdamage xrender
+PACKAGES = x11 x11-xcb xcb xcb-present xcomposite xfixes xdamage xrender
 LIBS = `pkg-config --libs ${PACKAGES}` -lm
 INCS = `pkg-config --cflags ${PACKAGES}`
 CFLAGS ?= -O2 -flto -pipe

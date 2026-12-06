@@ -32,6 +32,9 @@
 #include <X11/extensions/Xcomposite.h>
 #include <X11/extensions/Xdamage.h>
 #include <X11/extensions/Xrender.h>
+#include <X11/Xlib-xcb.h>
+#include <xcb/xcb.h>
+#include <xcb/present.h>
 
 #include "cm-global.h"
 #include "cm-event.h"
@@ -67,6 +70,9 @@ Display *dpy;
 Picture black_picture;
 Picture cshadow_picture;
 Picture root_tile;
+static Pixmap root_pixmap = None;
+static xcb_connection_t *present_conn;
+static Bool present_available;
 /* One alpha picture for all windows with a translucent frame: the frame
    opacity is global, so per-window pixmaps only duplicated the same mask. */
 Picture frame_alpha_picture;
@@ -1637,20 +1643,23 @@ paint_all(Display *dpy, XserverRegion region) {
   root_buffer = root_picture;
 #else
   if (unlikely(!root_buffer)) {
-    Pixmap rootPixmap = XCreatePixmap(
+    if (root_pixmap != None) {
+      XFreePixmap(dpy, root_pixmap);
+      root_pixmap = None;
+    }
+    root_pixmap = XCreatePixmap(
       dpy, root, root_width, root_height,
       DefaultDepth(dpy, g_screen));
 
-    if (!rootPixmap) {
+    if (!root_pixmap) {
       fprintf(stderr, "Cannot create root buffer pixmap\n");
       exit(1);
     }
 
-    root_buffer = XRenderCreatePicture(dpy, rootPixmap,
+    root_buffer = XRenderCreatePicture(dpy, root_pixmap,
       XRenderFindVisualFormat(dpy, DefaultVisual(dpy, g_screen)),
       0, 0);
 
-    XFreePixmap(dpy, rootPixmap);
     if (!root_buffer) {
       fprintf(stderr, "Cannot create root buffer picture\n");
       exit(1);
@@ -2085,17 +2094,27 @@ paint_all(Display *dpy, XserverRegion region) {
     w->damaged = 0;
 
 #if ! MONITOR_REPAINT
-    /* During a fade present one complete frame instead of updating the
-       screen through a disjoint damage region; a clipped copy can expose
-       a horizontal seam between the old and new window extents. */
-    if (fades)
-      XFixesSetPictureClipRegion(dpy, root_buffer, 0, 0, None);
-    else
-      XFixesSetPictureClipRegion(dpy, root_buffer, 0, 0, g_saved_damage);
-    XRenderComposite(
-      dpy, PictOpSrc, root_buffer, None,
-      root_picture, 0, 0, 0, 0, 0, 0,
-      root_width, root_height);
+    if (fades && present_available && present_conn && root_pixmap != None) {
+      /* Hand the completed frame to Present.  PresentCopy is synchronized
+         with the display's vertical blank, unlike a direct XRender blit. */
+      XFlush(dpy);
+      xcb_present_pixmap(present_conn, root, root_pixmap, 0,
+                         (xcb_xfixes_region_t)g_saved_damage, 0,
+                         0, 0, 0, 0, 0,
+                         XCB_PRESENT_OPTION_COPY, 0, 0, 0, 0, NULL);
+      xcb_flush(present_conn);
+    } else {
+      /* Fallback for servers without Present (e.g. Xvfb).  During a fade
+         present one complete frame instead of a disjoint damage region. */
+      if (fades)
+        XFixesSetPictureClipRegion(dpy, root_buffer, 0, 0, None);
+      else
+        XFixesSetPictureClipRegion(dpy, root_buffer, 0, 0, g_saved_damage);
+      XRenderComposite(
+        dpy, PictOpSrc, root_buffer, None,
+        root_picture, 0, 0, 0, 0, 0, 0,
+        root_width, root_height);
+    }
 #endif // ! MONITOR_REPAINT
 
   g_ndamage_rects = 0;
@@ -3056,8 +3075,13 @@ handle_ConfigureNotify(Display *dpy, XConfigureEvent *ce) {
   if (unlikely(!w)) {
     if (ce->window == root) {
       if (root_buffer) {
+        XSync(dpy, False);
         XRenderFreePicture(dpy, root_buffer);
         root_buffer = None;
+      }
+      if (root_pixmap != None) {
+        XFreePixmap(dpy, root_pixmap);
+        root_pixmap = None;
       }
       root_width = ce->width;
       root_height = ce->height;
@@ -3751,6 +3775,22 @@ main(int argc, char **argv) {
     exit(1);
   }
   g_dpy = dpy;
+
+  present_conn = XGetXCBConnection(dpy);
+  if (present_conn) {
+    const xcb_query_extension_reply_t *pext =
+      xcb_get_extension_data(present_conn, &xcb_present_id);
+    if (pext && pext->present) {
+      xcb_present_query_version_cookie_t vc =
+        xcb_present_query_version(present_conn, 1, 0);
+      xcb_present_query_version_reply_t *vr =
+        xcb_present_query_version_reply(present_conn, vc, NULL);
+      if (vr) {
+        present_available = (vr->major_version >= 1);
+        free(vr);
+      }
+    }
+  }
 
   XSetErrorHandler(error);
   if (synchronize) {
