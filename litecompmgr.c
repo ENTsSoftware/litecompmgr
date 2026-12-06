@@ -383,96 +383,6 @@ set_fade(Display *dpy, win *w, double start,
   w->damaged = 1;
 }
 
-static Bool
-rects_overlap(win *a, win *b) {
-  int ax2 = a->a.x + a->a.width + 2 * a->a.border_width;
-  int ay2 = a->a.y + a->a.height + 2 * a->a.border_width;
-  int bx2 = b->a.x + b->a.width + 2 * b->a.border_width;
-  int by2 = b->a.y + b->a.height + 2 * b->a.border_width;
-  return a->a.x < bx2 && ax2 > b->a.x
-      && a->a.y < by2 && ay2 > b->a.y;
-}
-
-/* Is an outgoing window fading out where w is being mapped? */
-static Bool
-fade_out_overlaps(win *w) {
-  fade *f;
-  for (f = fades; f; f = f->next) {
-    if (f->w == w || f->step >= 0) continue;
-    if (f->w->a.map_state == IsViewable) continue;
-    if (rects_overlap(f->w, w)) return True;
-  }
-  return False;
-}
-
-/* Speed up the outgoing fades that this incoming window covers.  They get
-   the first half of the transition; the incoming fade gets the second. */
-static Bool
-defer_fade_for_overlap(win *w) {
-  fade *f;
-  Bool found = False;
-
-  for (f = fades; f; f = f->next) {
-    if (f->w == w || f->step >= 0) continue;
-    if (f->w->a.map_state == IsViewable) continue;
-    if (!rects_overlap(f->w, w)) continue;
-    found = True;
-    if (f->step > -1.0) {
-      f->step *= 2.0;
-      if (f->step < -1.0) f->step = -1.0;
-    }
-  }
-  return found;
-}
-
-/* If the incoming window started fading before the outgoing one unmapped,
-   park the incoming fade and let the outgoing fade take the first half. */
-static Bool
-pause_overlapping_fade_ins(Display *dpy, win *outgoing) {
-  fade *f = fades;
-  Bool paused = False;
-
-  while (f) {
-    fade *next = f->next;
-    win *v = f->w;
-
-    if (v != outgoing && f->step > 0
-        && v->a.map_state == IsViewable
-        && rects_overlap(v, outgoing)) {
-      v->fade_target = (unsigned int)(f->finish * OPAQUE);
-      v->fade_pending = True;
-      v->opacity = 0;
-      v->damaged = 1;
-      dequeue_fade(dpy, f);
-      paused = True;
-    }
-    f = next;
-  }
-  return paused;
-}
-
-/* Start fade-ins that were waiting for their outgoing counterpart. */
-static void
-start_pending_fades(Display *dpy) {
-  win *w;
-
-  for (w = list; w; w = w->next) {
-    double target;
-    double step;
-
-    if (!w->fade_pending) continue;
-    if (fade_out_overlaps(w)) continue;
-
-    w->fade_pending = False;
-    w->opacity = 0;
-    w->damaged = 1;
-    target = (double)w->fade_target / OPAQUE;
-    step = fade_in_step * 2.0;
-    if (step > 1.0) step = 1.0;
-    set_fade(dpy, w, 0, target, step, 0, True, True);
-  }
-}
-
 long long
 fade_timeout(void) {
   long long now;
@@ -559,7 +469,6 @@ run_fades(Display *dpy) {
   }
 
   fade_time = now + fade_delta;
-  start_pending_fades(dpy);
 }
 
 static double
@@ -1683,6 +1592,33 @@ update_alpha_pict(Display *dpy, win *w) {
   w->alpha_pict_value = w->alpha_pict ? alpha : 0xffffffff;
 }
 
+/* During a workspace switch a new window fades in while the old one fades
+   out.  Only perform the incoming fade: keep the outgoing window fully
+   opaque underneath, so the desktop is never exposed. */
+static Bool
+fading_window_is_covered(win *w) {
+  win *v;
+  int wx1 = w->a.x;
+  int wy1 = w->a.y;
+  int wx2 = w->a.x + w->a.width + 2 * w->a.border_width;
+  int wy2 = w->a.y + w->a.height + 2 * w->a.border_width;
+
+  if (w->opacity == OPAQUE || w->a.map_state == IsViewable)
+    return False;
+
+  for (v = list; v && v != w; v = v->next) {
+    fade *f = find_fade(v);
+    if (!f || f->step <= 0 || v->opacity >= OPAQUE
+        || v->a.map_state != IsViewable)
+      continue;
+    if (v->a.x < wx2 && v->a.x + v->a.width + 2 * v->a.border_width > wx1
+        && v->a.y < wy2
+        && v->a.y + v->a.height + 2 * v->a.border_width > wy1)
+      return True;
+  }
+  return False;
+}
+
 static void
 paint_all(Display *dpy, XserverRegion region) {
   win *w;
@@ -2058,8 +1994,15 @@ paint_all(Display *dpy, XserverRegion region) {
     /* Update the opacity mask first: if it cannot be created, skip the
        whole window, including its shadow, instead of leaving an orphaned
        shadow behind. */
+    unsigned int saved_opacity = w->opacity;
+    Bool hold_opaque = fading_window_is_covered(w);
+    if (hold_opaque) w->opacity = OPAQUE;
+
     update_alpha_pict(dpy, w);
-    if (w->opacity != OPAQUE && !w->alpha_pict) continue;
+    if (w->opacity != OPAQUE && !w->alpha_pict) {
+      w->opacity = saved_opacity;
+      continue;
+    }
 
     XFixesSetPictureClipRegion(dpy,
       root_buffer, 0, 0, w->border_clip);
@@ -2096,7 +2039,10 @@ paint_all(Display *dpy, XserverRegion region) {
       }
       /* Do not composite the frame with a None mask: that would silently
          turn the requested translucent frame into a fully opaque one. */
-      if (!frame_alpha_picture) continue;
+      if (!frame_alpha_picture) {
+        if (hold_opaque) w->opacity = saved_opacity;
+        continue;
+      }
     }
 
     if (w->mode != WINDOW_SOLID || HAS_FRAME_OPACITY(w)) {
@@ -2165,6 +2111,7 @@ paint_all(Display *dpy, XserverRegion region) {
       }
     }
 
+    if (hold_opaque) w->opacity = saved_opacity;
   }
 
   /* All damage accumulated so far has been consumed into this frame (or
@@ -2449,18 +2396,9 @@ map_win(Display *dpy, Window id,
   if (!g_startup_building && !fades) sync_stack_order(dpy);
 
   if (fade && win_type_fade[w->window_type] && !w->excluded) {
-    if (defer_fade_for_overlap(w)) {
-      /* Let the old workspace finish fading out in the first half of the
-         transition; this window fades in during the second half. */
-      w->fade_pending = True;
-      w->fade_target = w->opacity;
-      w->opacity = 0;
-      w->damaged = 1;
-    } else {
-      set_fade(
-        dpy, w, 0, (double)w->opacity / OPAQUE,
-        fade_in_step, 0, True, True);
-    }
+    set_fade(
+      dpy, w, 0, (double)w->opacity / OPAQUE,
+      fade_in_step, 0, True, True);
   }
 
   set_paint_ignore_region_dirty();
@@ -2696,7 +2634,6 @@ unmap_win(Display *dpy, Window id, Bool fade) {
   XSelectInput(dpy, w->id, 0);
 
   w->a.map_state = IsUnmapped;
-  w->fade_pending = False;
   set_paint_ignore_region_dirty();
 
 
@@ -2721,13 +2658,6 @@ unmap_win(Display *dpy, Window id, Bool fade) {
     }
     set_fade(dpy, w, w->opacity * 1.0 / OPAQUE, 0.0,
              fade_out_step, unmap_callback, False, True);
-    if (pause_overlapping_fade_ins(dpy, w)) {
-      struct _fade *out = find_fade(w);
-      if (out) {
-        out->step *= 2.0;
-        if (out->step < -1.0) out->step = -1.0;
-      }
-    }
   } else
 #endif
     finish_unmap_win(dpy, w);
@@ -2999,84 +2929,6 @@ sync_stack_order(Display *dpy) {
   if (children) XFree(children);
 }
 
-/* Place w directly below the given sibling in the top-to-bottom list.
-   XConfigureEvent.above is the window immediately above w, or None when w
-   is at the top of the X stacking order.  The older restack_win() uses
-   "above" as the window w should be placed above, which is the opposite
-   direction and only fits the CirculateNotify paths. */
-static void
-restack_win_below(Display *dpy, win *w, Window above) {
-  Window old_above = w->next ? w->next->id : None;
-
-  if (old_above == above && (above != None || list == w))
-    return;
-
-  {
-    win **prev;
-
-    for (prev = &list; *prev; prev = &(*prev)->next) {
-      if (*prev == w) break;
-    }
-    if (!*prev) return;
-    *prev = w->next;
-  }
-
-  if (above == None) {
-    w->next = list;
-    list = w;
-    return;
-  }
-
-  {
-    win **prev;
-    for (prev = &list; *prev; prev = &(*prev)->next) {
-      if ((*prev)->id == above && !(*prev)->destroyed)
-        break;
-    }
-    if (*prev) {
-      w->next = (*prev)->next;
-      (*prev)->next = w;
-    } else {
-      /* The sibling may not be managed (e.g. an override-redirect or
-         unmapped window).  Falling back to the top is safer than dropping
-         the window to the bottom of the stack. */
-      w->next = list;
-      list = w;
-    }
-  }
-}
-
-void
-restack_win(Display *dpy, win *w, Window new_above) {
-  Window old_above;
-
-  if (w->next) {
-    old_above = w->next->id;
-  } else {
-    old_above = None;
-  }
-
-  if (old_above != new_above) {
-    win **prev;
-
-    /* unhook */
-    for (prev = &list; *prev; prev = &(*prev)->next) {
-      if ((*prev) == w) break;
-    }
-
-    *prev = w->next;
-
-    /* rehook */
-    for (prev = &list; *prev; prev = &(*prev)->next) {
-      if ((*prev)->id == new_above && !(*prev)->destroyed)
-        break;
-    }
-
-    w->next = *prev;
-    *prev = w;
-  }
-}
-
 static void
 do_configure_win(Display *dpy, win* w){
   XConfigureEvent* ce = &w->queue_configure;
@@ -3172,12 +3024,8 @@ handle_ConfigureNotify(Display *dpy, XConfigureEvent *ce) {
     // interested in the final position and size (after timeout), a change in size
     // invalidates the pixmap, so remember any resize event.
     g_configure_needed = True;
-    if (stack_changed) {
-      if (!fades)
-        sync_stack_order(dpy);
-      else
-        restack_win_below(dpy, w, ce->above);
-    }
+    if (stack_changed && !fades)
+      sync_stack_order(dpy);
   }
   w->need_configure = True;
   if (w->a.width != ce->width || w->a.height != ce->height
@@ -3209,9 +3057,7 @@ circulate_win(Display *dpy, XCirculateEvent *ce) {
     new_above = None;
   }
 
-  if (fades)
-    restack_win(dpy, w, new_above);
-  else
+  if (!fades)
     sync_stack_order(dpy);
   clip_changed = True;
 }
