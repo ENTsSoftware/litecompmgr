@@ -104,6 +104,8 @@ typedef struct _win {
   int shadow_width;
   int shadow_height;
   unsigned int opacity;
+  Bool fade_pending; /* waiting for an overlapping fade-out to finish */
+  unsigned int fade_target; /* opacity to use when the pending fade starts */
   Bool excluded; /* WM_CLASS in the effect blacklist: no fades/corners/shadows */
   Bool class_checked; /* WM_CLASS has been queried for this window */
   bool userdefined_opacity; // Do not set inactive opacity, if the client requests a custom

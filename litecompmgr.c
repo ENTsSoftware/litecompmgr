@@ -383,6 +383,96 @@ set_fade(Display *dpy, win *w, double start,
   w->damaged = 1;
 }
 
+static Bool
+rects_overlap(win *a, win *b) {
+  int ax2 = a->a.x + a->a.width + 2 * a->a.border_width;
+  int ay2 = a->a.y + a->a.height + 2 * a->a.border_width;
+  int bx2 = b->a.x + b->a.width + 2 * b->a.border_width;
+  int by2 = b->a.y + b->a.height + 2 * b->a.border_width;
+  return a->a.x < bx2 && ax2 > b->a.x
+      && a->a.y < by2 && ay2 > b->a.y;
+}
+
+/* Is an outgoing window fading out where w is being mapped? */
+static Bool
+fade_out_overlaps(win *w) {
+  fade *f;
+  for (f = fades; f; f = f->next) {
+    if (f->w == w || f->step >= 0) continue;
+    if (f->w->a.map_state == IsViewable) continue;
+    if (rects_overlap(f->w, w)) return True;
+  }
+  return False;
+}
+
+/* Speed up the outgoing fades that this incoming window covers.  They get
+   the first half of the transition; the incoming fade gets the second. */
+static Bool
+defer_fade_for_overlap(win *w) {
+  fade *f;
+  Bool found = False;
+
+  for (f = fades; f; f = f->next) {
+    if (f->w == w || f->step >= 0) continue;
+    if (f->w->a.map_state == IsViewable) continue;
+    if (!rects_overlap(f->w, w)) continue;
+    found = True;
+    if (f->step > -1.0) {
+      f->step *= 2.0;
+      if (f->step < -1.0) f->step = -1.0;
+    }
+  }
+  return found;
+}
+
+/* If the incoming window started fading before the outgoing one unmapped,
+   park the incoming fade and let the outgoing fade take the first half. */
+static Bool
+pause_overlapping_fade_ins(Display *dpy, win *outgoing) {
+  fade *f = fades;
+  Bool paused = False;
+
+  while (f) {
+    fade *next = f->next;
+    win *v = f->w;
+
+    if (v != outgoing && f->step > 0
+        && v->a.map_state == IsViewable
+        && rects_overlap(v, outgoing)) {
+      v->fade_target = (unsigned int)(f->finish * OPAQUE);
+      v->fade_pending = True;
+      v->opacity = 0;
+      v->damaged = 1;
+      dequeue_fade(dpy, f);
+      paused = True;
+    }
+    f = next;
+  }
+  return paused;
+}
+
+/* Start fade-ins that were waiting for their outgoing counterpart. */
+static void
+start_pending_fades(Display *dpy) {
+  win *w;
+
+  for (w = list; w; w = w->next) {
+    double target;
+    double step;
+
+    if (!w->fade_pending) continue;
+    if (fade_out_overlaps(w)) continue;
+
+    w->fade_pending = False;
+    w->opacity = 0;
+    w->damaged = 1;
+    target = (double)w->fade_target / OPAQUE;
+    step = fade_in_step * 2.0;
+    if (step > 1.0) step = 1.0;
+    set_fade(dpy, w, 0, target, step, 0, True, True);
+  }
+}
+
 long long
 fade_timeout(void) {
   long long now;
@@ -469,6 +559,7 @@ run_fades(Display *dpy) {
   }
 
   fade_time = now + fade_delta;
+  start_pending_fades(dpy);
 }
 
 static double
@@ -2358,9 +2449,18 @@ map_win(Display *dpy, Window id,
   if (!g_startup_building && !fades) sync_stack_order(dpy);
 
   if (fade && win_type_fade[w->window_type] && !w->excluded) {
-    set_fade(
-      dpy, w, 0, (double)w->opacity / OPAQUE,
-      fade_in_step, 0, True, True);
+    if (defer_fade_for_overlap(w)) {
+      /* Let the old workspace finish fading out in the first half of the
+         transition; this window fades in during the second half. */
+      w->fade_pending = True;
+      w->fade_target = w->opacity;
+      w->opacity = 0;
+      w->damaged = 1;
+    } else {
+      set_fade(
+        dpy, w, 0, (double)w->opacity / OPAQUE,
+        fade_in_step, 0, True, True);
+    }
   }
 
   set_paint_ignore_region_dirty();
@@ -2596,6 +2696,7 @@ unmap_win(Display *dpy, Window id, Bool fade) {
   XSelectInput(dpy, w->id, 0);
 
   w->a.map_state = IsUnmapped;
+  w->fade_pending = False;
   set_paint_ignore_region_dirty();
 
 
@@ -2620,6 +2721,13 @@ unmap_win(Display *dpy, Window id, Bool fade) {
     }
     set_fade(dpy, w, w->opacity * 1.0 / OPAQUE, 0.0,
              fade_out_step, unmap_callback, False, True);
+    if (pause_overlapping_fade_ins(dpy, w)) {
+      struct _fade *out = find_fade(w);
+      if (out) {
+        out->step *= 2.0;
+        if (out->step < -1.0) out->step = -1.0;
+      }
+    }
   } else
 #endif
     finish_unmap_win(dpy, w);
