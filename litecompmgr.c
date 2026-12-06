@@ -1592,33 +1592,6 @@ update_alpha_pict(Display *dpy, win *w) {
   w->alpha_pict_value = w->alpha_pict ? alpha : 0xffffffff;
 }
 
-/* During a workspace switch a new window fades in while the old one fades
-   out.  Only perform the incoming fade: keep the outgoing window fully
-   opaque underneath, so the desktop is never exposed. */
-static Bool
-fading_window_is_covered(win *w) {
-  win *v;
-  int wx1 = w->a.x;
-  int wy1 = w->a.y;
-  int wx2 = w->a.x + w->a.width + 2 * w->a.border_width;
-  int wy2 = w->a.y + w->a.height + 2 * w->a.border_width;
-
-  if (w->opacity == OPAQUE || w->a.map_state == IsViewable)
-    return False;
-
-  for (v = list; v && v != w; v = v->next) {
-    fade *f = find_fade(v);
-    if (!f || f->step <= 0 || v->opacity >= OPAQUE
-        || v->a.map_state != IsViewable)
-      continue;
-    if (v->a.x < wx2 && v->a.x + v->a.width + 2 * v->a.border_width > wx1
-        && v->a.y < wy2
-        && v->a.y + v->a.height + 2 * v->a.border_width > wy1)
-      return True;
-  }
-  return False;
-}
-
 static void
 paint_all(Display *dpy, XserverRegion region) {
   win *w;
@@ -1994,15 +1967,8 @@ paint_all(Display *dpy, XserverRegion region) {
     /* Update the opacity mask first: if it cannot be created, skip the
        whole window, including its shadow, instead of leaving an orphaned
        shadow behind. */
-    unsigned int saved_opacity = w->opacity;
-    Bool hold_opaque = fading_window_is_covered(w);
-    if (hold_opaque) w->opacity = OPAQUE;
-
     update_alpha_pict(dpy, w);
-    if (w->opacity != OPAQUE && !w->alpha_pict) {
-      w->opacity = saved_opacity;
-      continue;
-    }
+    if (w->opacity != OPAQUE && !w->alpha_pict) continue;
 
     XFixesSetPictureClipRegion(dpy,
       root_buffer, 0, 0, w->border_clip);
@@ -2039,10 +2005,7 @@ paint_all(Display *dpy, XserverRegion region) {
       }
       /* Do not composite the frame with a None mask: that would silently
          turn the requested translucent frame into a fully opaque one. */
-      if (!frame_alpha_picture) {
-        if (hold_opaque) w->opacity = saved_opacity;
-        continue;
-      }
+      if (!frame_alpha_picture) continue;
     }
 
     if (w->mode != WINDOW_SOLID || HAS_FRAME_OPACITY(w)) {
@@ -2111,7 +2074,6 @@ paint_all(Display *dpy, XserverRegion region) {
       }
     }
 
-    if (hold_opaque) w->opacity = saved_opacity;
   }
 
   /* All damage accumulated so far has been consumed into this frame (or
@@ -2929,6 +2891,84 @@ sync_stack_order(Display *dpy) {
   if (children) XFree(children);
 }
 
+/* Place w directly below the given sibling in the top-to-bottom list.
+   XConfigureEvent.above is the window immediately above w, or None when w
+   is at the top of the X stacking order.  The older restack_win() uses
+   "above" as the window w should be placed above, which is the opposite
+   direction and only fits the CirculateNotify paths. */
+static void
+restack_win_below(Display *dpy, win *w, Window above) {
+  Window old_above = w->next ? w->next->id : None;
+
+  if (old_above == above && (above != None || list == w))
+    return;
+
+  {
+    win **prev;
+
+    for (prev = &list; *prev; prev = &(*prev)->next) {
+      if (*prev == w) break;
+    }
+    if (!*prev) return;
+    *prev = w->next;
+  }
+
+  if (above == None) {
+    w->next = list;
+    list = w;
+    return;
+  }
+
+  {
+    win **prev;
+    for (prev = &list; *prev; prev = &(*prev)->next) {
+      if ((*prev)->id == above && !(*prev)->destroyed)
+        break;
+    }
+    if (*prev) {
+      w->next = (*prev)->next;
+      (*prev)->next = w;
+    } else {
+      /* The sibling may not be managed (e.g. an override-redirect or
+         unmapped window).  Falling back to the top is safer than dropping
+         the window to the bottom of the stack. */
+      w->next = list;
+      list = w;
+    }
+  }
+}
+
+void
+restack_win(Display *dpy, win *w, Window new_above) {
+  Window old_above;
+
+  if (w->next) {
+    old_above = w->next->id;
+  } else {
+    old_above = None;
+  }
+
+  if (old_above != new_above) {
+    win **prev;
+
+    /* unhook */
+    for (prev = &list; *prev; prev = &(*prev)->next) {
+      if ((*prev) == w) break;
+    }
+
+    *prev = w->next;
+
+    /* rehook */
+    for (prev = &list; *prev; prev = &(*prev)->next) {
+      if ((*prev)->id == new_above && !(*prev)->destroyed)
+        break;
+    }
+
+    w->next = *prev;
+    *prev = w;
+  }
+}
+
 static void
 do_configure_win(Display *dpy, win* w){
   XConfigureEvent* ce = &w->queue_configure;
@@ -3024,8 +3064,12 @@ handle_ConfigureNotify(Display *dpy, XConfigureEvent *ce) {
     // interested in the final position and size (after timeout), a change in size
     // invalidates the pixmap, so remember any resize event.
     g_configure_needed = True;
-    if (stack_changed && !fades)
-      sync_stack_order(dpy);
+    if (stack_changed) {
+      if (!fades)
+        sync_stack_order(dpy);
+      else
+        restack_win_below(dpy, w, ce->above);
+    }
   }
   w->need_configure = True;
   if (w->a.width != ce->width || w->a.height != ce->height
@@ -3057,7 +3101,9 @@ circulate_win(Display *dpy, XCirculateEvent *ce) {
     new_above = None;
   }
 
-  if (!fades)
+  if (fades)
+    restack_win(dpy, w, new_above);
+  else
     sync_stack_order(dpy);
   clip_changed = True;
 }
