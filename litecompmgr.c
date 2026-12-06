@@ -2085,7 +2085,13 @@ paint_all(Display *dpy, XserverRegion region) {
     w->damaged = 0;
 
 #if ! MONITOR_REPAINT
-    XFixesSetPictureClipRegion(dpy, root_buffer, 0, 0, g_saved_damage);
+    /* During a fade present one complete frame instead of updating the
+       screen through a disjoint damage region; a clipped copy can expose
+       a horizontal seam between the old and new window extents. */
+    if (fades)
+      XFixesSetPictureClipRegion(dpy, root_buffer, 0, 0, None);
+    else
+      XFixesSetPictureClipRegion(dpy, root_buffer, 0, 0, g_saved_damage);
     XRenderComposite(
       dpy, PictOpSrc, root_buffer, None,
       root_picture, 0, 0, 0, 0, 0, 0,
