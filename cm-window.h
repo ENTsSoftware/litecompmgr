@@ -117,6 +117,7 @@ typedef struct _win {
   Bool content_gone; /* client subwindow vanished: draw the snapshot */
   Bool snapshot_stale; /* refresh the snapshot on the next paint */
   Bool paint_needed;
+  Bool stack_seen; /* temporary membership flag for sync_stack_order */
   unsigned int left_width;
   unsigned int right_width;
   unsigned int top_width;

@@ -67,6 +67,7 @@ typedef struct _fade {
 
 fade *fades;
 Display *dpy;
+static void add_damage(Display *dpy, XserverRegion damage);
 Picture black_picture;
 Picture cshadow_picture;
 Picture root_tile;
@@ -93,6 +94,11 @@ static void flush_pending_damage(Display *dpy, XserverRegion region);
 XserverRegion all_damage;
 XserverRegion g_xregion_tmp;
 XserverRegion g_saved_damage;
+#define MAX_FADE_DAMAGE_RECTS 256
+static XserverRegion g_fade_damage;
+static XRectangle g_fade_rects[MAX_FADE_DAMAGE_RECTS];
+static int g_nfade_rects;
+static Bool g_fade_batching;
 /* Background region for the root prepaint: the damage area minus the inner
    rectangles of opaque solid windows.  Keeping the window borders in this
    region gives the anti-aliased rounded-corner mask something to blend with
@@ -405,15 +411,38 @@ fade_timeout(void) {
   return delta;
 }
 
+static void
+fade_window_rect(win *w, XRectangle *r) {
+  int x = w->a.x, y = w->a.y;
+  int x2 = x + w->a.width + 2 * w->a.border_width;
+  int y2 = y + w->a.height + 2 * w->a.border_width;
+
+  if (w->shadow) {
+    int sx = w->a.x + w->shadow_dx;
+    int sy = w->a.y + w->shadow_dy;
+    if (sx < x) x = sx;
+    if (sy < y) y = sy;
+    if (sx + w->shadow_width > x2) x2 = sx + w->shadow_width;
+    if (sy + w->shadow_height > y2) y2 = sy + w->shadow_height;
+  }
+  r->x = x;
+  r->y = y;
+  r->width = x2 - x;
+  r->height = y2 - y;
+}
+
 void
 run_fades(Display *dpy) {
   long long now = get_time_in_milliseconds();
   fade *next = fades;
   int steps;
   Bool need_dequeue;
+  Bool old_batching = g_fade_batching;
 
 
   if (fade_time - now > 0) return;
+  g_fade_batching = True;
+  g_nfade_rects = 0;
   {
     long long steps_ll = 1 + (now - fade_time) / fade_delta;
     /* A suspend/resume or a long stall must not overflow the step count. */
@@ -465,6 +494,12 @@ run_fades(Display *dpy) {
       }
     }
 
+    if (g_nfade_rects < MAX_FADE_DAMAGE_RECTS) {
+      fade_window_rect(w, &g_fade_rects[g_nfade_rects++]);
+    } else if (w->extents) {
+      add_damage(dpy, w->extents);
+    }
+
     /* The opacity changed, so this window must be painted even if it is
        unmapped and has no client damage: callbacks and paint both rely on
        w->damaged to know that it is still part of the fade. */
@@ -475,6 +510,12 @@ run_fades(Display *dpy) {
   }
 
   fade_time = now + fade_delta;
+  g_fade_batching = old_batching;
+  if (g_nfade_rects > 0) {
+    XFixesSetRegion(dpy, g_fade_damage, g_fade_rects, g_nfade_rects);
+    add_damage(dpy, g_fade_damage);
+    g_nfade_rects = 0;
+  }
 }
 
 static double
@@ -1521,6 +1562,15 @@ static int alpha_cache_count;
 static unsigned long alpha_cache_tick;
 
 static Picture
+alpha_picture_set(Display *dpy, Picture picture, unsigned short alpha) {
+  XRenderColor c;
+  c.red = c.green = c.blue = 0;
+  c.alpha = alpha;
+  XRenderFillRectangle(dpy, PictOpSrc, picture, &c, 0, 0, 1, 1);
+  return picture;
+}
+
+static Picture
 alpha_picture_acquire(Display *dpy, unsigned short alpha) {
   int i;
   int slot = -1;
@@ -1543,15 +1593,18 @@ alpha_picture_acquire(Display *dpy, unsigned short alpha) {
     }
   }
 
-  picture = solid_picture(dpy, False, (double)alpha / 65535.0, 0, 0, 0);
-  if (!picture) return None;
+  if (slot >= 0 && alpha_cache[slot].picture) {
+    /* Reuse the cached 1x1 mask instead of destroying and recreating an
+       identical picture on every fade step. */
+    picture = alpha_picture_set(dpy, alpha_cache[slot].picture, alpha);
+  } else {
+    picture = solid_picture(dpy, False, (double)alpha / 65535.0, 0, 0, 0);
+    if (!picture) return None;
+  }
 
   if (slot >= 0) {
-    if (alpha_cache[slot].picture) {
-      XRenderFreePicture(dpy, alpha_cache[slot].picture);
-    } else {
+    if (alpha_cache[slot].picture == None)
       alpha_cache_count++;
-    }
     alpha_cache[slot].picture = picture;
     alpha_cache[slot].value = alpha;
     alpha_cache[slot].refs = 1;
@@ -2742,7 +2795,8 @@ determine_mode(Display *dpy, win *w) {
 
   if (w->extents) {
     damage_rects_invalidate();
-    add_damage(dpy, w->extents);
+    if (!g_fade_batching)
+      add_damage(dpy, w->extents);
   }
 }
 
@@ -2899,17 +2953,20 @@ sync_stack_order(Display *dpy) {
 
   for (i = n; i > 0; i--) {
     w = find_win(children[i - 1]);
-    if (!w) continue;
-    for (j = 0; j < m; j++) if (order[j] == w) break;
-    if (j == m) order[m++] = w;
+    if (!w || w->stack_seen) continue;
+    w->stack_seen = True;
+    order[m++] = w;
   }
   for (w = list; w; w = w->next) {
-    for (j = 0; j < m; j++) if (order[j] == w) break;
-    if (j == m) order[m++] = w;
+    if (w->stack_seen) continue;
+    w->stack_seen = True;
+    order[m++] = w;
   }
 
-  for (j = 0; j < m; j++)
+  for (j = 0; j < m; j++) {
     order[j]->next = (j + 1 < m) ? order[j + 1] : NULL;
+    order[j]->stack_seen = False;
+  }
   list = m ? order[0] : NULL;
 
   free(order);
@@ -3916,12 +3973,13 @@ main(int argc, char **argv) {
   init_corner_templates(dpy);
 
   all_damage = XFixesCreateRegion(dpy, 0, 0);
+  g_fade_damage = XFixesCreateRegion(dpy, 0, 0);
   all_damage_is_dirty = False;
   g_xregion_tmp = XFixesCreateRegion(dpy, 0, 0);
   g_saved_damage = XFixesCreateRegion(dpy, 0, 0);
   g_bg_region = XFixesCreateRegion(dpy, 0, 0);
   g_bg_tmp = XFixesCreateRegion(dpy, 0, 0);
-  if (!all_damage || !g_xregion_tmp || !g_saved_damage
+  if (!all_damage || !g_fade_damage || !g_xregion_tmp || !g_saved_damage
       || !g_bg_region || !g_bg_tmp) {
     fprintf(stderr, "Cannot create XFixes regions\n");
     exit(1);
